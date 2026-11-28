@@ -1,5 +1,18 @@
+diff --git a/xbmc/pvr/PVRManager.cpp b/xbmc/pvr/PVRManager.cpp
+index 47bc3a4..536089e 100644
+--- a/xbmc/pvr/PVRManager.cpp
++++ b/xbmc/pvr/PVRManager.cpp
+@@ -567,6 +567,8 @@ void CPVRManager::Process()
+     try
+     {
+       m_pendingUpdates->ExecutePendingJobs();
++      // Prune hidden/deleted membership even when no navigation window is open.
++      m_playbackState->RefreshNavigation();
+     }
+     catch (...)
+     {
 diff --git a/xbmc/pvr/PVRPlaybackState.cpp b/xbmc/pvr/PVRPlaybackState.cpp
-index 34f0ff5..4fb9558 100644
+index 34f0ff5..1747604 100644
 --- a/xbmc/pvr/PVRPlaybackState.cpp
 +++ b/xbmc/pvr/PVRPlaybackState.cpp
 @@ -67,7 +67,7 @@ void CPVRPlaybackState::ReInit()
@@ -90,13 +103,18 @@ index 34f0ff5..4fb9558 100644
  
      auto duration = std::chrono::system_clock::now().time_since_epoch();
      uint64_t tsMillis = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-@@ -615,6 +636,30 @@ void CPVRPlaybackState::SetActiveChannelGroup(
+@@ -615,6 +636,48 @@ void CPVRPlaybackState::SetActiveChannelGroup(
    SetActiveChannelGroup(group);
  }
  
 +CPVRChannelNavigation::Members CPVRPlaybackState::GetNavigationOrder() const
 +{
 +  std::unique_lock<CCriticalSection> lock(m_critSection);
++  if (m_playingChannel)
++  {
++    if (const auto group = GetActiveChannelGroup(m_playingChannel->IsRadio()))
++      m_navigation.Refresh(*group);
++  }
 +  return m_navigation.Order();
 +}
 +
@@ -104,17 +122,30 @@ index 34f0ff5..4fb9558 100644
 +    const CPVRChannelGroupMember& from, int delta) const
 +{
 +  std::unique_lock<CCriticalSection> lock(m_critSection);
++  if (const auto group = GetActiveChannelGroup(from.IsRadio()))
++    m_navigation.Refresh(*group);
 +  return m_navigation.Step(from, delta);
 +}
 +
-+void CPVRPlaybackState::OnChannelListSorted(const CPVRChannelGroup& group, SortDescription sort)
++void CPVRPlaybackState::OnChannelListSorted(const CPVRChannelGroup& group,
++                                            CFileItemList& items,
++                                            SortDescription sort,
++                                            bool returning)
 +{
 +  std::unique_lock<CCriticalSection> lock(m_critSection);
-+  if (m_playingChannel && m_playingChannel->IsRadio() == group.IsRadio())
++  const auto active = GetActiveChannelGroup(group.IsRadio());
++  if (!m_playingChannel || (m_playingChannel->IsRadio() == group.IsRadio() && active &&
++                           active->GroupID() == group.GroupID()))
++    m_navigation.ListSorted(group, m_playingChannel.get(), items, sort, returning);
++}
++
++void CPVRPlaybackState::RefreshNavigation()
++{
++  std::unique_lock<CCriticalSection> lock(m_critSection);
++  if (m_playingChannel)
 +  {
-+    const auto active = GetActiveChannelGroup(group.IsRadio());
-+    if (active && active->GroupID() == group.GroupID())
-+      m_navigation.SortChanged(group, *m_playingChannel, sort);
++    if (const auto group = GetActiveChannelGroup(m_playingChannel->IsRadio()))
++      m_navigation.Refresh(*group);
 +  }
 +}
 +
@@ -122,7 +153,7 @@ index 34f0ff5..4fb9558 100644
  {
    if (bRadio)
 diff --git a/xbmc/pvr/PVRPlaybackState.h b/xbmc/pvr/PVRPlaybackState.h
-index 63a721c..058a82d 100644
+index 63a721c..7ef3bcb 100644
 --- a/xbmc/pvr/PVRPlaybackState.h
 +++ b/xbmc/pvr/PVRPlaybackState.h
 @@ -8,6 +8,7 @@
@@ -133,19 +164,23 @@ index 63a721c..058a82d 100644
  #include "threads/CriticalSection.h"
  #include "utils/ContentUtils.h"
  
-@@ -215,6 +216,11 @@ public:
+@@ -215,6 +216,15 @@ public:
     */
    void SetActiveChannelGroup(const std::shared_ptr<CPVRChannelGroup>& group);
  
 +  CPVRChannelNavigation::Members GetNavigationOrder() const;
 +  std::shared_ptr<CPVRChannelGroupMember> StepChannel(
 +      const CPVRChannelGroupMember& from, int delta) const;
-+  void OnChannelListSorted(const CPVRChannelGroup& group, SortDescription sort);
++  void OnChannelListSorted(const CPVRChannelGroup& group,
++                           CFileItemList& items,
++                           SortDescription sort,
++                           bool returning);
++  void RefreshNavigation();
 +
    /*!
     * @brief Get the active channel group.
     * @param bRadio True to get the active radio group, false to get the active TV group.
-@@ -256,6 +262,7 @@ public:
+@@ -256,6 +266,7 @@ public:
  
  private:
    void ClearData();
@@ -153,11 +188,11 @@ index 63a721c..058a82d 100644
  
    /*!
     * @brief Return the next item to play automatically, if any.
-@@ -279,6 +286,7 @@ private:
+@@ -279,6 +290,7 @@ private:
                           const CDateTime& time);
  
    mutable CCriticalSection m_critSection;
-+  CPVRChannelNavigation m_navigation;
++  mutable CPVRChannelNavigation m_navigation;
  
    std::shared_ptr<CPVRChannelGroupMember> m_playingChannel;
    std::shared_ptr<CPVRRecording> m_playingRecording;
@@ -186,10 +221,10 @@ index f52ee27..f9749fe 100644
              PVRChannelsPath.h)
 diff --git a/xbmc/pvr/channels/PVRChannelNavigation.cpp b/xbmc/pvr/channels/PVRChannelNavigation.cpp
 new file mode 100644
-index 0000000..259a95e
+index 0000000..d128ba8
 --- /dev/null
 +++ b/xbmc/pvr/channels/PVRChannelNavigation.cpp
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,248 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -235,6 +270,7 @@ index 0000000..259a95e
 +  if (changed)
 +    Rebuild(group, ChannelListSort(group));
 +
++  Refresh(group);
 +  const int position = Position(playing);
 +  if (changed || position != m_order.Position())
 +  {
@@ -243,35 +279,129 @@ index 0000000..259a95e
 +  }
 +}
 +
-+void CPVRChannelNavigation::SortChanged(const CPVRChannelGroup& group,
-+                                        const CPVRChannelGroupMember& playing,
-+                                        SortDescription sort)
++void CPVRChannelNavigation::ListSorted(const CPVRChannelGroup& group,
++                                       const CPVRChannelGroupMember* playing,
++                                       CFileItemList& items,
++                                       SortDescription sort,
++                                       bool returning)
 +{
-+  if (m_group == group.GroupID() && m_radio == group.IsRadio() && m_sort.sortBy == sort.sortBy &&
-+      m_sort.sortOrder == sort.sortOrder && m_sort.sortAttributes == sort.sortAttributes)
-+    return;
++  Members displayed;
++  for (const auto& item : items)
++  {
++    if (const auto member = item->GetPVRChannelGroupMemberInfoTag())
++      displayed.push_back(member);
++  }
 +
-+  Rebuild(group, sort);
-+  m_order.Select(Position(playing));
-+  Publish();
++  const bool changed = m_group != group.GroupID() || m_radio != group.IsRadio() ||
++                       m_sort.sortBy != sort.sortBy || m_sort.sortOrder != sort.sortOrder ||
++                       m_sort.sortAttributes != sort.sortAttributes;
++  if (playing && (returning || changed))
++  {
++    Capture(group, sort, displayed);
++    Refresh(group);
++    m_order.Select(Position(*playing));
++    Publish();
++  }
++  if (playing)
++  {
++    Refresh(group);
++    // Last played changes during playback. Render the frozen sequence on ordinary
++    // refreshes too; only an explicit return, sort or group change captures a new one.
++    std::map<std::pair<int, int>, CFileItemPtr> available;
++    std::vector<CFileItemPtr> otherItems;
++    for (const auto& item : items)
++    {
++      if (const auto member = item->GetPVRChannelGroupMemberInfoTag())
++        available.emplace(member->Channel()->StorageId(), item);
++      else
++        otherItems.push_back(item);
++    }
++    items.ClearItems();
++    for (const auto& item : otherItems)
++      items.Add(item);
++    for (const auto& member : m_members)
++    {
++      const auto found = available.find(member->Channel()->StorageId());
++      if (found != available.end())
++        items.Add(found->second);
++    }
++    displayed = m_members;
++  }
++
++  // Preserve the actual displayed order for the first tune from an idle list.
++  m_listGroup = group.GroupID();
++  m_listRadio = group.IsRadio();
++  m_listSort = sort;
++  m_listMembers = std::move(displayed);
 +}
 +
 +void CPVRChannelNavigation::Rebuild(const CPVRChannelGroup& group, SortDescription sort)
 +{
++  if (m_listGroup == group.GroupID() && m_listRadio == group.IsRadio() &&
++      m_listSort.sortBy == sort.sortBy && m_listSort.sortOrder == sort.sortOrder &&
++      m_listSort.sortAttributes == sort.sortAttributes)
++  {
++    Capture(group, sort, m_listMembers);
++    Refresh(group);
++    return;
++  }
++
 +  CFileItemList items;
 +  for (const auto& member : group.GetMembers(CPVRChannelGroup::Include::ONLY_VISIBLE))
 +    items.Add(std::make_shared<CFileItem>(member));
 +  items.Sort(sort);
-+
-+  m_members.clear();
-+  m_members.reserve(items.Size());
++  Members members;
 +  for (const auto& item : items)
-+    m_members.push_back(item->GetPVRChannelGroupMemberInfoTag());
++    members.push_back(item->GetPVRChannelGroupMemberInfoTag());
++  Capture(group, sort, std::move(members));
++}
 +
++void CPVRChannelNavigation::Capture(const CPVRChannelGroup& group,
++                                    SortDescription sort,
++                                    Members members)
++{
++  m_members = std::move(members);
 +  m_group = group.GroupID();
 +  m_radio = group.IsRadio();
 +  m_sort = sort;
-+  m_order.Reset(items.Size());
++  m_order.Reset(static_cast<int>(m_members.size()));
++}
++
++void CPVRChannelNavigation::Refresh(const CPVRChannelGroup& group)
++{
++  if (m_group != group.GroupID() || m_radio != group.IsRadio())
++    return;
++  if (group.IsHidden() || group.IsDeleted())
++  {
++    Reset();
++    return;
++  }
++
++  std::map<std::pair<int, int>, std::shared_ptr<CPVRChannelGroupMember>> visible;
++  for (const auto& member : group.GetMembers(CPVRChannelGroup::Include::ONLY_VISIBLE))
++    visible.emplace(member->Channel()->StorageId(), member);
++
++  Members members;
++  int position = -1;
++  int previous = -1;
++  for (std::size_t i = 0; i < m_members.size(); ++i)
++  {
++    const auto found = visible.find(m_members[i]->Channel()->StorageId());
++    if (found == visible.end())
++      continue;
++    if (static_cast<int>(i) == m_order.Position())
++      position = static_cast<int>(members.size());
++    if (static_cast<int>(i) == m_order.Previous())
++      previous = static_cast<int>(members.size());
++    members.push_back(found->second);
++  }
++  const bool removed = members.size() != m_members.size();
++  m_members = std::move(members);
++  if (removed)
++  {
++    m_order.Remap(static_cast<int>(m_members.size()), position, previous);
++    Publish();
++  }
 +}
 +
 +int CPVRChannelNavigation::Position(const CPVRChannelGroupMember& member) const
@@ -300,6 +430,8 @@ index 0000000..259a95e
 +void CPVRChannelNavigation::Reset()
 +{
 +  m_group = -1;
++  m_listGroup = -1;
++  m_listMembers.clear();
 +  m_members.clear();
 +  m_order.Reset(0);
 +  Publish();
@@ -343,10 +475,10 @@ index 0000000..259a95e
 +}
 diff --git a/xbmc/pvr/channels/PVRChannelNavigation.h b/xbmc/pvr/channels/PVRChannelNavigation.h
 new file mode 100644
-index 0000000..054b454
+index 0000000..04e718f
 --- /dev/null
 +++ b/xbmc/pvr/channels/PVRChannelNavigation.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,57 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -375,9 +507,12 @@ index 0000000..054b454
 +  using Members = std::vector<std::shared_ptr<CPVRChannelGroupMember>>;
 +
 +  void Select(const CPVRChannelGroup& group, const CPVRChannelGroupMember& playing);
-+  void SortChanged(const CPVRChannelGroup& group,
-+                   const CPVRChannelGroupMember& playing,
-+                   SortDescription sort);
++  void ListSorted(const CPVRChannelGroup& group,
++                  const CPVRChannelGroupMember* playing,
++                  CFileItemList& items,
++                  SortDescription sort,
++                  bool returning);
++  void Refresh(const CPVRChannelGroup& group);
 +  void Reset();
 +
 +  const Members& Order() const { return m_members; }
@@ -385,10 +520,15 @@ index 0000000..054b454
 +
 +private:
 +  void Rebuild(const CPVRChannelGroup& group, SortDescription sort);
++  void Capture(const CPVRChannelGroup& group, SortDescription sort, Members members);
 +  void Publish();
 +  int Position(const CPVRChannelGroupMember& member) const;
 +
 +  Members m_members;
++  Members m_listMembers;
++  int m_listGroup{-1};
++  bool m_listRadio{false};
++  SortDescription m_listSort{};
 +  SortDescription m_sort{};
 +  int m_group{-1};
 +  bool m_radio{false};
@@ -398,10 +538,10 @@ index 0000000..054b454
 +} // namespace PVR
 diff --git a/xbmc/pvr/channels/PVRNavigationOrder.h b/xbmc/pvr/channels/PVRNavigationOrder.h
 new file mode 100644
-index 0000000..9807f95
+index 0000000..8abb835
 --- /dev/null
 +++ b/xbmc/pvr/channels/PVRNavigationOrder.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,92 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -421,6 +561,14 @@ index 0000000..9807f95
 +  {
 +    *this = {};
 +    m_size = size;
++  }
++
++  // Pruning membership must not count as a movement or confirm a reversal.
++  void Remap(int size, int position, int previous)
++  {
++    m_size = size;
++    m_position = position;
++    m_previous = previous;
 +  }
 +
 +  int Step(int position, int delta) const
@@ -717,10 +865,18 @@ index 0000000..28894ae
 +};
 +} // namespace PVR
 diff --git a/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp b/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp
-index 9c079c8..e0e2aab 100644
+index 9c079c8..fc621bc 100644
 --- a/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp
 +++ b/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp
-@@ -184,8 +184,7 @@ void CGUIDialogPVRChannelsOSD::Update()
+@@ -28,6 +28,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -184,8 +185,7 @@ void CGUIDialogPVRChannelsOSD::Update()
          pvrMgr.PlaybackState()->GetActiveChannelGroup(channel->IsRadio());
      if (group)
      {
@@ -730,6 +886,21 @@ index 9c079c8..e0e2aab 100644
        for (const auto& groupMember : groupMembers)
        {
          m_vecItems->Add(std::make_shared<CFileItem>(groupMember));
+@@ -245,6 +245,14 @@ void CGUIDialogPVRChannelsOSD::GotoChannel(int iItem)
+ 
+   // Preserve the item before closing self, because this will clear m_vecItems
+   const std::shared_ptr<CFileItem> item = m_vecItems->Get(iItem);
++  // A backend or channel manager may have removed/hidden an entry since this
++  // dialog was populated. Validate again before allowing a stale row to tune.
++  const auto member = item->GetPVRChannelGroupMemberInfoTag();
++  const auto order = CServiceBroker::GetPVRManager().PlaybackState()->GetNavigationOrder();
++  if (!member || std::none_of(order.begin(), order.end(), [&](const auto& candidate) {
++        return candidate->Channel()->StorageId() == member->Channel()->StorageId();
++      }))
++    return;
+ 
+   if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+           CSettings::SETTING_PVRMENU_CLOSECHANNELOSDONSWITCH))
 diff --git a/xbmc/pvr/guilib/PVRGUIChannelNavigator.cpp b/xbmc/pvr/guilib/PVRGUIChannelNavigator.cpp
 index cb30543..fc936b1 100644
 --- a/xbmc/pvr/guilib/PVRGUIChannelNavigator.cpp
@@ -769,7 +940,7 @@ index cb30543..fc936b1 100644
  
  void CPVRGUIChannelNavigator::SelectChannel(
 diff --git a/xbmc/pvr/windows/GUIWindowPVRChannels.cpp b/xbmc/pvr/windows/GUIWindowPVRChannels.cpp
-index e323c31..16a2053 100644
+index e323c31..d96e2d5 100644
 --- a/xbmc/pvr/windows/GUIWindowPVRChannels.cpp
 +++ b/xbmc/pvr/windows/GUIWindowPVRChannels.cpp
 @@ -23,6 +23,7 @@
@@ -788,7 +959,15 @@ index e323c31..16a2053 100644
  #include "utils/Variant.h"
  
  #include <mutex>
-@@ -410,6 +412,23 @@ CGUIWindowPVRTVChannels::CGUIWindowPVRTVChannels()
+@@ -156,6 +158,7 @@ bool CGUIWindowPVRChannelsBase::OnMessage(CGUIMessage& message)
+   {
+     case GUI_MSG_WINDOW_INIT:
+     {
++      m_navigationReturn = true;
+       const CPVRChannelsPath path(message.GetStringParam(0));
+       if (path.IsValid() && path.IsChannelGroup())
+       {
+@@ -410,6 +413,25 @@ CGUIWindowPVRTVChannels::CGUIWindowPVRTVChannels()
  {
  }
  
@@ -805,7 +984,9 @@ index e323c31..16a2053 100644
 +  {
 +    auto sort = view->GetSortMethod();
 +    sort.sortOrder = view->GetSortOrder();
-+    CServiceBroker::GetPVRManager().PlaybackState()->OnChannelListSorted(*group, sort);
++    CServiceBroker::GetPVRManager().PlaybackState()->OnChannelListSorted(
++        *group, items, sort, m_navigationReturn);
++    m_navigationReturn = false;
 +  }
 +}
 +
@@ -813,15 +994,17 @@ index e323c31..16a2053 100644
  {
    return CPVRChannelsPath(false, m_bShowHiddenChannels, GetChannelGroup()->GroupName(),
 diff --git a/xbmc/pvr/windows/GUIWindowPVRChannels.h b/xbmc/pvr/windows/GUIWindowPVRChannels.h
-index 257b595..e4c1b9a 100644
+index 257b595..7039daf 100644
 --- a/xbmc/pvr/windows/GUIWindowPVRChannels.h
 +++ b/xbmc/pvr/windows/GUIWindowPVRChannels.h
-@@ -42,6 +42,8 @@ private:
+@@ -42,7 +42,10 @@ private:
    void UpdateEpg(const CFileItemPtr& item);
  
  protected:
 +  void FormatAndSort(CFileItemList& items) override;
 +
    bool m_bShowHiddenChannels = false;
++  bool m_navigationReturn = true;
  };
  
+ class CGUIWindowPVRTVChannels : public CGUIWindowPVRChannelsBase
