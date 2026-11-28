@@ -1,0 +1,1022 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cec7e6d..028391e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.5)
+ project(pvr.hts)
+ 
+ find_package(Kodi REQUIRED)
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  find_path(RAPIDJSON_INCLUDE_DIR rapidjson/document.h)
++  if(NOT RAPIDJSON_INCLUDE_DIR)
++    message(FATAL_ERROR "RapidJSON headers required for Kodi channel navigation")
++  endif()
++  include_directories(SYSTEM ${RAPIDJSON_INCLUDE_DIR})
++endif()
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ 
+@@ -52,8 +59,9 @@ set(HTS_SOURCES_TVHEADEND
+                 src/tvheadend/AddonSettings.h   
+                 src/tvheadend/AutoRecordings.cpp
+                 src/tvheadend/AutoRecordings.h
+-                src/tvheadend/ChannelTuningPredictor.h
+-                src/tvheadend/ChannelTuningPredictor.cpp
++                src/tvheadend/NavigationClient.h
++                src/tvheadend/NavigationClient.cpp
++                src/tvheadend/NavigationHint.h
+                 src/tvheadend/HTSPConnection.h
+                 src/tvheadend/HTSPConnection.cpp
+                 src/tvheadend/HTSPDemuxer.h
+diff --git a/src/Tvheadend.cpp b/src/Tvheadend.cpp
+index 2d10053..c279e09 100644
+--- a/src/Tvheadend.cpp
++++ b/src/Tvheadend.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "Tvheadend.h"
+ 
++#include "tvheadend/NavigationClient.h"
++
+ #include "tvheadend/HTSPConnection.h"
+ #include "tvheadend/HTSPDemuxer.h"
+ #include "tvheadend/HTSPMessage.h"
+@@ -33,6 +35,7 @@ CTvheadend::CTvheadend(const kodi::addon::IInstanceInfo& instance)
+     m_settings(new InstanceSettings(*this)),
+     m_conn(new HTSPConnection(m_settings, *this)),
+     m_streamchange(false),
++    m_navigationInstance(instance.GetNumber()),
+     m_vfs(new HTSPVFS(m_settings, *m_conn)),
+     m_queue(static_cast<size_t>(-1)),
+     m_asyncState(m_settings->GetResponseTimeout()),
+@@ -42,10 +45,9 @@ CTvheadend::CTvheadend(const kodi::addon::IInstanceInfo& instance)
+     m_playingLiveStream(false),
+     m_playingRecording(nullptr)
+ {
+-  for (int i = 0; i < 1 || i < m_settings->GetTotalTuners(); i++)
+-  {
++  for (int i = 0; i < m_settings->GetTotalTuners(); ++i)
+     m_dmx.emplace_back(new HTSPDemuxer(m_settings, *this, *m_conn));
+-  }
++  m_slots.resize(m_dmx.size());
+   m_dmx_active = m_dmx[0];
+ }
+ 
+@@ -64,10 +66,13 @@ void CTvheadend::Start()
+ {
+   CreateThread();
+   m_conn->Start();
++  if (m_dmx.size() > 1)
++    m_navigationWorker = std::thread(&CTvheadend::RunNavigation, this);
+ }
+ 
+ void CTvheadend::Stop()
+ {
++  StopNavigation();
+   for (auto* dmx : m_dmx)
+     dmx->Close();
+ 
+@@ -1548,9 +1553,15 @@ bool CTvheadend::HasCapability(const std::string& capability) const
+ 
+ PVR_ERROR CTvheadend::OnSystemSleep()
+ {
+-  // close demuxers
+-  for (auto* dmx : m_dmx)
+-    dmx->Close();
++  {
++    std::lock_guard lock(m_poolMutex);
++    m_suspended = true;
++    for (auto* dmx : m_dmx)
++      dmx->Close();
++    std::fill(m_slots.begin(), m_slots.end(), NavigationSlot{});
++    m_playingLiveStream = false;
++    m_streamchange = false;
++  }
+ 
+   // close backend connection
+   m_conn->OnSleep();
+@@ -1560,6 +1571,8 @@ PVR_ERROR CTvheadend::OnSystemSleep()
+ PVR_ERROR CTvheadend::OnSystemWake()
+ {
+   m_conn->OnWake();
++  std::lock_guard lock(m_poolMutex);
++  m_suspended = false;
+   return PVR_ERROR_NO_ERROR;
+ }
+ 
+@@ -1631,7 +1644,7 @@ bool CTvheadend::IsRealTimeStream()
+   if (m_playingRecording)
+     return m_vfs->IsRealTimeStream();
+   else
+-    return m_dmx_active->IsRealTimeStream();
++    return m_dmx_active.load()->IsRealTimeStream();
+ }
+ 
+ /* **************************************************************************
+@@ -1683,32 +1696,6 @@ void CTvheadend::ConnectionStateChange(const std::string& connectionString,
+   kodi::addon::CInstancePVRClient::ConnectionStateChange(connectionString, newState, message);
+ }
+ 
+-void CTvheadend::CloseExpiredSubscriptions()
+-{
+-  // predictive tuning active?
+-  if (m_dmx.size() > 1)
+-  {
+-    int closeDelay = m_settings->GetPreTunerCloseDelay();
+-    if (closeDelay > 0)
+-    {
+-      for (auto* dmx : m_dmx)
+-      {
+-        // do not close the running subscription if it is currently paused
+-        if (m_playingLiveStream && dmx == m_dmx_active && dmx->IsPaused())
+-          continue;
+-
+-        time_t lastUse = dmx->GetLastUse();
+-        if (lastUse > 0 && lastUse + closeDelay < std::time(nullptr))
+-        {
+-          Logger::Log(LogLevel::LEVEL_TRACE, "closing expired subscription %u",
+-                      dmx->GetSubscriptionId());
+-          dmx->Close();
+-        }
+-      }
+-    }
+-  }
+-}
+-
+ void CTvheadend::Process()
+ {
+   while (!m_threadStop)
+@@ -1721,9 +1708,6 @@ void CTvheadend::Process()
+     if (m_threadStop)
+       continue;
+ 
+-    // check for expired predictive tuning subscriptions and close those
+-    CloseExpiredSubscriptions();
+-
+     if (!bSuccess || !msg.GetHTSPMessage())
+       continue;
+ 
+@@ -1877,12 +1861,16 @@ void CTvheadend::PushEpgEventUpdate(const Event& epg, EPG_EVENT_STATE state)
+ 
+ void CTvheadend::SyncInitCompleted()
+ {
+-  if (!m_stateRebuilt)
++  if (!m_stateRebuilt.exchange(true))
+   {
+-    m_stateRebuilt = true;
+-
+-    for (auto* dmx : m_dmx)
+-      dmx->RebuildState();
++    {
++      std::lock_guard lock(m_poolMutex);
++      if (!m_suspended)
++      {
++        for (auto* dmx : m_dmx)
++          dmx->RebuildState();
++      }
++    }
+ 
+     m_vfs->RebuildState();
+   }
+@@ -2208,11 +2196,6 @@ void CTvheadend::ParseChannelAddOrUpdate(htsmsg_t* msg, bool bAdd)
+     Logger::Log(LogLevel::LEVEL_DEBUG, "channel %s id:%u, name:%s", (bAdd ? "added" : "updated"),
+                 channel.GetId(), channel.GetName().c_str());
+ 
+-    if (bAdd)
+-      m_channelTuningPredictor.AddChannel(channel);
+-    else
+-      m_channelTuningPredictor.UpdateChannel(comparison, channel);
+-
+     if (m_asyncState.GetState() > ASYNC_CHN)
+       TriggerChannelUpdate();
+   }
+@@ -2231,7 +2214,6 @@ void CTvheadend::ParseChannelDelete(htsmsg_t* msg)
+ 
+   /* Erase */
+   m_channels.erase(u32);
+-  m_channelTuningPredictor.RemoveChannel(u32);
+   TriggerChannelUpdate();
+ }
+ 
+@@ -2887,191 +2869,262 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
+   return number++;
+ }
+ 
+-void CTvheadend::TuneOnOldest(uint32_t channelId)
++void CTvheadend::RunNavigation()
+ {
+-  HTSPDemuxer* oldest = nullptr;
+-
+-  for (auto* dmx : m_dmx)
++  using namespace std::chrono_literals;
++  NavigationClient navigation(m_navigationInstance);
++  std::unique_lock waitLock(m_navigationMutex);
++  while (!m_navigationStop)
+   {
+-    if (dmx->GetChannelId() == channelId)
++    waitLock.unlock();
+     {
+-      dmx->Weight(SUBSCRIPTION_WEIGHT_PRETUNING);
+-      return;
++      std::unique_lock poolLock(m_poolMutex, std::try_to_lock);
++      if (poolLock && !m_suspended)
++        MaintainSubscriptions(navigation.Read());
+     }
+-    if (dmx == m_dmx_active)
+-      continue;
+-
+-    if (!oldest || dmx->GetLastUse() <= oldest->GetLastUse())
+-      oldest = dmx;
++    waitLock.lock();
++    m_navigationEvent.wait_for(waitLock, 100ms, [this] { return m_navigationStop; });
+   }
++}
+ 
+-  if (oldest)
++void CTvheadend::StopNavigation()
++{
+   {
+-    Logger::Log(LogLevel::LEVEL_TRACE, "pretuning channel %u on subscription %u",
+-                m_channels[channelId].GetNum(), oldest->GetSubscriptionId());
+-    oldest->Open(channelId, SUBSCRIPTION_WEIGHT_PRETUNING);
++    std::lock_guard lock(m_navigationMutex);
++    m_navigationStop = true;
+   }
++  m_navigationEvent.notify_one();
++  if (m_navigationWorker.joinable())
++    m_navigationWorker.join();
+ }
+ 
+-void CTvheadend::PredictiveTune(uint32_t fromChannelId, uint32_t toChannelId)
++void CTvheadend::MaintainSubscriptions(const NavigationHint& hint)
+ {
+-  std::lock_guard<std::recursive_mutex> lock(m_mutex);
++  using namespace std::chrono_literals;
++  const auto now = NavigationClock::now();
++  if (hint.active != m_hint.active || hint.order != m_hint.order ||
++      hint.predictions != m_hint.predictions)
++    m_retryAfter.clear();
++  m_hint = hint;
+ 
+-  /* Consult the predictive tuning helper for which channel
+-   * should be predictably tuned next */
+-  uint32_t predictedChannelId =
+-      m_channelTuningPredictor.PredictNextChannelId(fromChannelId, toChannelId);
++  const bool localPlayback = m_playingLiveStream.load();
++  const auto playing = localPlayback ? m_dmx_active.load()->GetChannelId() : 0;
++  const auto required = RequiredPredictions(hint, m_dmx.size(), playing);
+ 
+-  if (predictedChannelId != predictivetune::CHANNEL_ID_NONE)
+-    TuneOnOldest(predictedChannelId);
+-}
++  for (std::size_t i = 0; i < m_dmx.size(); ++i)
++  {
++    auto& slot = m_slots[i];
++    auto* demux = m_dmx[i];
++    if (slot.active)
++      continue;
+ 
+-bool CTvheadend::OpenLiveStream(const kodi::addon::PVRChannel& chn)
+-{
+-  HTSPDemuxer* oldest = m_dmx[0];
++    if (demux->GetChannelId() != slot.channel)
++      slot = {};
+ 
+-  if (m_dmx.size() == 1)
++    if (!slot.channel)
++      continue;
++
++    const bool reserved = (!localPlayback && slot.channel == hint.Playing()) ||
++                          std::find(required.begin(), required.end(), slot.channel) != required.end();
++    if (slot.reserved != reserved)
++    {
++      slot.reserved = reserved;
++      if (reserved)
++        slot.lastUsed = ++m_lastUsed;
++      else
++        slot.released = now;
++    }
++    demux->Trim();
++  }
++
++  if (!m_conn->IsReady())
++    return;
++
++  // Do at most one subscription operation per tick so foreground tunes can acquire the pool.
++  for (std::size_t i = 0; i < m_slots.size(); ++i)
+   {
+-    /* speedup things if we don't use predictive tuning */
+-    m_playingLiveStream = oldest->Open(chn.GetUniqueId(), SUBSCRIPTION_WEIGHT_SERVERCONF);
+-    m_dmx_active = oldest;
+-    return m_playingLiveStream;
++    if (m_slots[i].Expired(now, m_settings->GetPreTunerCloseDelay()))
++    {
++      m_dmx[i]->Close();
++      m_slots[i] = {};
++      return;
++    }
+   }
+ 
+-  /* If we have a lingering subscription for the target channel
+-   * we reuse that subscription */
+-  for (auto* dmx : m_dmx)
++  for (std::size_t i = 0; i < m_slots.size(); ++i)
+   {
+-    if (dmx->GetChannelId() == chn.GetUniqueId())
++    auto& slot = m_slots[i];
++    if (slot.needsPostTune)
+     {
+-      Logger::Log(LogLevel::LEVEL_TRACE, "retuning channel %u on subscription %u",
+-                  m_channels[chn.GetUniqueId()].GetNum(), dmx->GetSubscriptionId());
++      if (m_dmx[i]->IsPaused())
++        m_dmx[i]->Speed(1000);
++      m_dmx[i]->Weight(SUBSCRIPTION_WEIGHT_POSTTUNING);
++      slot.needsPostTune = false;
++      return;
++    }
++  }
+ 
+-      if (dmx != m_dmx_active)
+-      {
+-        /* Lower the priority on the current subscription */
+-        m_dmx_active->Weight(SUBSCRIPTION_WEIGHT_POSTTUNING);
+-        uint32_t prevId = m_dmx_active->GetChannelId();
++  for (const auto channel : required)
++  {
++    if (std::any_of(m_slots.begin(), m_slots.end(),
++                    [channel](const auto& slot) { return slot.channel == channel; }))
++      continue;
+ 
+-        /* Promote the lingering subscription to the active one */
+-        dmx->Weight(SUBSCRIPTION_WEIGHT_NORMAL);
+-        m_dmx_active = dmx;
++    if (const auto retry = m_retryAfter.find(channel);
++        retry != m_retryAfter.end() && retry->second > now)
++      continue;
+ 
+-        PredictiveTune(prevId, chn.GetUniqueId());
+-        m_streamchange = true;
+-      }
++    const std::size_t index = RecycleSlot(m_slots, m_hint);
++    if (index == m_slots.size())
++      return;
++    m_slots[index] = {};
++    if (m_dmx[index]->Open(channel, SUBSCRIPTION_WEIGHT_PRETUNING))
++      m_slots[index] = {channel, false, true, ++m_lastUsed, now};
++    else
++      m_retryAfter[channel] = NavigationClock::now() + 2s;
++    return;
++  }
++}
+ 
+-      m_playingLiveStream = true;
+-      return true;
+-    }
++void CTvheadend::ReleaseLiveStream()
++{
++  if (!m_playingLiveStream.exchange(false))
++    return;
+ 
+-    if (dmx->GetLastUse() < oldest->GetLastUse())
+-      oldest = dmx;
++  const auto active = m_dmx_active.load();
++  const auto index = std::find(m_dmx.begin(), m_dmx.end(), active) - m_dmx.begin();
++  if (m_dmx.size() == 1)
++  {
++    active->Close();
++    m_slots[index] = {};
++  }
++  else
++  {
++    m_slots[index].active = false;
++    m_slots[index].released = NavigationClock::now();
++    m_slots[index].lastUsed = ++m_lastUsed;
++    m_slots[index].needsPostTune = true;
+   }
++}
+ 
+-  /* If we don't have an existing subscription for the channel we create one
+-   * on the oldest demuxer */
+-  Logger::Log(LogLevel::LEVEL_TRACE, "tuning channel %u on subscription %u",
+-              m_channels[chn.GetUniqueId()].GetNum(), oldest->GetSubscriptionId());
++bool CTvheadend::OpenLiveStream(const kodi::addon::PVRChannel& chn)
++{
++  std::lock_guard lock(m_poolMutex);
++  const auto channel = chn.GetUniqueId();
++  if (m_suspended)
++    return false;
+ 
+-  uint32_t prevId = m_dmx_active->GetChannelId();
+-  m_dmx_active->Weight(SUBSCRIPTION_WEIGHT_POSTTUNING);
++  if (m_playingLiveStream && m_dmx_active.load()->GetChannelId() == channel)
++    return true;
+ 
+-  m_playingLiveStream = oldest->Open(chn.GetUniqueId(), SUBSCRIPTION_WEIGHT_NORMAL);
+-  m_dmx_active = oldest;
+-  if (m_playingLiveStream)
+-    PredictiveTune(prevId, chn.GetUniqueId());
++  ReleaseLiveStream();
++  m_streamchange = false;
++  const auto weight = m_dmx.size() == 1 ? SUBSCRIPTION_WEIGHT_SERVERCONF
++                                        : SUBSCRIPTION_WEIGHT_NORMAL;
++  for (std::size_t i = 0; i < m_slots.size(); ++i)
++  {
++    if (m_dmx[i]->GetChannelId() == channel)
++    {
++      if (m_dmx[i]->IsPaused())
++        m_dmx[i]->Speed(1000);
++      m_dmx[i]->Weight(weight);
++      m_slots[i] = {channel, true, false, ++m_lastUsed, {}};
++      m_dmx_active = m_dmx[i];
++      m_streamchange = true;
++      m_playingLiveStream = true;
++      return true;
++    }
++  }
+ 
+-  return m_playingLiveStream;
++  std::size_t index = RecycleSlot(m_slots, m_hint);
++  if (index == m_slots.size())
++  {
++    // Foreground playback needs one slot even when all slots held old predictions.
++    for (auto& slot : m_slots)
++      slot.reserved = false;
++    index = RecycleSlot(m_slots, m_hint);
++  }
++
++  m_slots[index] = {};
++  if (!m_dmx[index]->Open(channel, weight))
++    return false;
++  m_slots[index] = {channel, true, false, ++m_lastUsed, {}};
++  m_dmx_active = m_dmx[index];
++  m_playingLiveStream = true;
++  return true;
+ }
+ 
+ DEMUX_PACKET* CTvheadend::DemuxRead()
+ {
+-  DEMUX_PACKET* pkt = nullptr;
+-
+-  if (m_streamchange)
++  if (m_streamchange.exchange(false))
+   {
+-    /* when switching to a previously used channel, we have to trigger a stream
+-     * change update through kodi. We don't queue that through the dmx packet
+-     * buffer, as we really want to use the currently queued packets for
+-     * immediate playback. */
+-    pkt = kodi::addon::CInstancePVRClient::AllocateDemuxPacket(0);
+-    pkt->iStreamId = DEMUX_SPECIALID_STREAMCHANGE;
+-    m_streamchange = false;
+-    return pkt;
++    auto* packet = kodi::addon::CInstancePVRClient::AllocateDemuxPacket(0);
++    if (packet)
++      packet->iStreamId = DEMUX_SPECIALID_STREAMCHANGE;
++    return packet;
+   }
+-
+-  for (auto* dmx : m_dmx)
+-  {
+-    if (dmx == m_dmx_active)
+-      pkt = dmx->Read();
+-    else
+-      dmx->Trim();
+-  }
+-  return pkt;
++  return m_dmx_active.load()->Read();
+ }
+ 
+ void CTvheadend::CloseLiveStream()
+ {
+-  // If predictive tuning is active, demuxers will be closed automatically once they are expired.
+-  if (m_dmx.size() == 1)
+-    m_dmx_active->Close();
+-
+-  m_playingLiveStream = false;
++  std::lock_guard lock(m_poolMutex);
++  ReleaseLiveStream();
++  m_streamchange = false;
+ }
+ 
+ void CTvheadend::DemuxFlush()
+ {
+-  m_dmx_active->Flush();
++  m_dmx_active.load()->Flush();
+ }
+ 
+ void CTvheadend::DemuxAbort()
+ {
+   // If predictive tuning is active, demuxers will be closed/aborted automatically once they are expired.
+   if (m_dmx.size() == 1)
+-    m_dmx_active->Abort();
++    m_dmx_active.load()->Abort();
+ }
+ 
+ bool CTvheadend::SeekTime(double time, bool backward, double& startpts)
+ {
+-  return m_dmx_active->Seek(time, backward, startpts);
++  return m_dmx_active.load()->Seek(time, backward, startpts);
+ }
+ 
+ void CTvheadend::SetSpeed(int speed)
+ {
+-  m_dmx_active->Speed(speed);
++  m_dmx_active.load()->Speed(speed);
+ }
+ 
+ void CTvheadend::FillBuffer(bool mode)
+ {
+-  m_dmx_active->FillBuffer(mode);
++  m_dmx_active.load()->FillBuffer(mode);
+ }
+ 
+ PVR_ERROR CTvheadend::GetStreamProperties(std::vector<kodi::addon::PVRStreamProperties>& streams)
+ {
+-  return m_dmx_active->CurrentStreams(streams);
++  return m_dmx_active.load()->CurrentStreams(streams);
+ }
+ 
+ PVR_ERROR CTvheadend::GetSignalStatus(int channelUid, kodi::addon::PVRSignalStatus& sig)
+ {
+-  return m_dmx_active->CurrentSignal(sig);
++  return m_dmx_active.load()->CurrentSignal(sig);
+ }
+ 
+ PVR_ERROR CTvheadend::GetDescrambleInfo(int channelUid, kodi::addon::PVRDescrambleInfo& info)
+ {
+-  return m_dmx_active->CurrentDescrambleInfo(info);
++  return m_dmx_active.load()->CurrentDescrambleInfo(info);
+ }
+ 
+ bool CTvheadend::IsTimeshifting()
+ {
+-  return m_dmx_active->IsTimeShifting();
++  return m_dmx_active.load()->IsTimeShifting();
+ }
+ 
+ PVR_ERROR CTvheadend::GetStreamTimes(kodi::addon::PVRStreamTimes& times)
+ {
+   if (m_playingLiveStream)
+   {
+-    return m_dmx_active->GetStreamTimes(times);
++    return m_dmx_active.load()->GetStreamTimes(times);
+   }
+ 
+   std::lock_guard<std::recursive_mutex> lock(m_mutex);
+diff --git a/src/Tvheadend.h b/src/Tvheadend.h
+index 1a57b84..b4bd783 100644
+--- a/src/Tvheadend.h
++++ b/src/Tvheadend.h
+@@ -15,10 +15,10 @@ extern "C"
+ }
+ 
+ #include "tvheadend/AutoRecordings.h"
+-#include "tvheadend/ChannelTuningPredictor.h"
+ #include "tvheadend/HTSPMessage.h"
+ #include "tvheadend/IHTSPConnectionListener.h"
+ #include "tvheadend/IHTSPDemuxPacketHandler.h"
++#include "tvheadend/NavigationHint.h"
+ #include "tvheadend/Profile.h"
+ #include "tvheadend/TimeRecordings.h"
+ #include "tvheadend/entity/Channel.h"
+@@ -31,9 +31,13 @@ extern "C"
+ #include "kodi/addon-instance/PVR.h"
+ #include "kodi/tools/Thread.h"
+ 
++#include <atomic>
++#include <condition_variable>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -148,8 +152,10 @@ private:
+   /*
+    * Predictive tuning
+    */
+-  void PredictiveTune(uint32_t fromChannelId, uint32_t toChannelId);
+-  void TuneOnOldest(uint32_t channelId);
++  void RunNavigation();
++  void MaintainSubscriptions(const tvheadend::NavigationHint& hint);
++  void ReleaseLiveStream();
++  void StopNavigation();
+ 
+   /*
+    * Message processing (CThread implementation)
+@@ -237,7 +243,6 @@ public:
+   bool IsTimeshifting();
+   bool IsRealTimeStream() override;
+ 
+-  void CloseExpiredSubscriptions();
+ 
+   /*
+    * VFS (pass-thru)
+@@ -267,10 +272,21 @@ public:
+   tvheadend::HTSPConnection* m_conn;
+ 
+   std::vector<tvheadend::HTSPDemuxer*> m_dmx;
+-  tvheadend::HTSPDemuxer* m_dmx_active;
+-  bool m_streamchange;
++  std::atomic<tvheadend::HTSPDemuxer*> m_dmx_active;
++  std::atomic<bool> m_streamchange;
++  const uint32_t m_navigationInstance;
++  std::mutex m_poolMutex;
++  std::vector<tvheadend::NavigationSlot> m_slots;
++  tvheadend::NavigationHint m_hint;
++  std::map<uint32_t, tvheadend::NavigationClock::time_point> m_retryAfter;
++  uint64_t m_lastUsed{0};
++  bool m_suspended{false};
++  std::mutex m_navigationMutex;
++  std::condition_variable m_navigationEvent;
++  bool m_navigationStop{false};
++  std::thread m_navigationWorker;
+   tvheadend::HTSPVFS* m_vfs;
+-  bool m_stateRebuilt{false};
++  std::atomic<bool> m_stateRebuilt{false};
+ 
+   HTSPMessageQueue m_queue;
+ 
+@@ -279,8 +295,6 @@ public:
+   tvheadend::entity::Recordings m_recordings;
+   tvheadend::entity::Schedules m_schedules;
+ 
+-  tvheadend::ChannelTuningPredictor m_channelTuningPredictor;
+-
+   tvheadend::SHTSPEventList m_events;
+ 
+   tvheadend::utilities::AsyncState m_asyncState;
+@@ -290,6 +304,6 @@ public:
+ 
+   int m_epgMaxDays;
+ 
+-  bool m_playingLiveStream;
++  std::atomic<bool> m_playingLiveStream;
+   tvheadend::entity::Recording* m_playingRecording;
+ };
+diff --git a/src/tvheadend/HTSPConnection.h b/src/tvheadend/HTSPConnection.h
+index 8f82a71..07bc6b2 100644
+--- a/src/tvheadend/HTSPConnection.h
++++ b/src/tvheadend/HTSPConnection.h
+@@ -63,6 +63,11 @@ public:
+                         int iResponseTimeout = -1);
+ 
+   int GetProtocol() const;
++  bool IsReady() const
++  {
++    std::lock_guard lock(m_mutex);
++    return m_ready;
++  }
+ 
+   std::string GetWebURL(const char* fmt, ...) const;
+ 
+diff --git a/src/tvheadend/InstanceSettings.cpp b/src/tvheadend/InstanceSettings.cpp
+index aadaea9..7788ad1 100644
+--- a/src/tvheadend/InstanceSettings.cpp
++++ b/src/tvheadend/InstanceSettings.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "InstanceSettings.h"
+ 
++#include <algorithm>
++
+ #include "HTSPTypes.h"
+ #include "utilities/Logger.h"
+ 
+@@ -98,7 +100,9 @@ void InstanceSettings::ReadSettings()
+ 
+   /* Predictive Tuning */
+   m_bPretunerEnabled = ReadBoolSetting("pretuner_enabled", DEFAULT_PRETUNER_ENABLED);
+-  SetTotalTuners(m_bPretunerEnabled ? ReadIntSetting("total_tuners", DEFAULT_TOTAL_TUNERS) : 1);
++  SetTotalTuners(
++      m_bPretunerEnabled ? std::clamp(ReadIntSetting("total_tuners", DEFAULT_TOTAL_TUNERS), 2, 10)
++                        : 1);
+   SetPreTunerCloseDelay(
+       m_bPretunerEnabled ? ReadIntSetting("pretuner_closedelay", DEFAULT_PRETUNER_CLOSEDELAY) : 0);
+ 
+diff --git a/src/tvheadend/InstanceSettings.h b/src/tvheadend/InstanceSettings.h
+index 418931e..dfa6019 100644
+--- a/src/tvheadend/InstanceSettings.h
++++ b/src/tvheadend/InstanceSettings.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++
+ #include "kodi/AddonBase.h"
+ 
+ #include <string>
+@@ -119,7 +121,7 @@ private:
+   bool m_bAsyncEpg;
+   bool m_bPretunerEnabled;
+   int m_iTotalTuners;
+-  int m_iPreTunerCloseDelay;
++  std::atomic<int> m_iPreTunerCloseDelay;
+   bool m_iAutorecApproxTime;
+   int m_iAutorecMaxDiff;
+   bool m_bAutorecUseRegEx;
+diff --git a/src/tvheadend/NavigationClient.cpp b/src/tvheadend/NavigationClient.cpp
+new file mode 100644
+index 0000000..cfd1e2a
+--- /dev/null
++++ b/src/tvheadend/NavigationClient.cpp
+@@ -0,0 +1,146 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "NavigationClient.h"
++
++#if defined(__linux__) && !defined(__ANDROID__)
++#include <cerrno>
++#include <cstring>
++#include <rapidjson/document.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <utility>
++#endif
++
++using namespace tvheadend;
++
++NavigationClient::~NavigationClient()
++{
++  Disconnect();
++}
++
++#if defined(__linux__) && !defined(__ANDROID__)
++namespace
++{
++constexpr std::size_t MAX_PACKET = 128 * 1024;
++}
++
++bool tvheadend::ParseNavigationHint(std::string_view packet,
++                                    uint32_t instance,
++                                    NavigationHint& hint)
++{
++  if (packet.empty() || packet.size() > MAX_PACKET || packet.find('\0') != std::string_view::npos)
++    return false;
++
++  rapidjson::Document json;
++  json.Parse<rapidjson::kParseIterativeFlag>(packet.data(), packet.size());
++  if (json.HasParseError() || !json.IsObject() || !json.HasMember("version") ||
++      !json["version"].IsInt() || json["version"].GetInt() != 1 || !json.HasMember("sent_ms") ||
++      !json["sent_ms"].IsInt64() || !json.HasMember("order") || !json["order"].IsArray() ||
++      !json.HasMember("predictions") || !json["predictions"].IsArray() ||
++      json["predictions"].Size() > 2)
++    return false;
++
++  const auto order = json["order"].GetArray();
++  const auto validPosition = [&order](const rapidjson::Value& position, bool unset)
++  {
++    return position.IsInt() &&
++           ((unset && position.GetInt() == -1) ||
++            (position.GetInt() >= 0 && static_cast<unsigned>(position.GetInt()) < order.Size()));
++  };
++
++  if (!json.HasMember("active") || !validPosition(json["active"], true) ||
++      !json.HasMember("previous") || !validPosition(json["previous"], true))
++    return false;
++
++  NavigationHint parsed;
++  parsed.sentMs = json["sent_ms"].GetInt64();
++  parsed.active = json["active"].GetInt();
++  parsed.previous = json["previous"].GetInt();
++  parsed.order.reserve(order.Size());
++  for (const auto& entry : order)
++  {
++    if (!entry.IsArray() || entry.Size() != 2 || !entry[0].IsInt64() || !entry[1].IsUint())
++      return false;
++    parsed.order.push_back(entry[0].GetInt64() == instance ? entry[1].GetUint() : 0);
++  }
++
++  for (const auto& target : json["predictions"].GetArray())
++  {
++    if (parsed.active < 0 || !validPosition(target, false) || target.GetInt() == parsed.active)
++      return false;
++    const auto channel = parsed.order[target.GetInt()];
++    if (channel && std::find(parsed.predictions.begin(), parsed.predictions.end(), channel) ==
++                       parsed.predictions.end())
++      parsed.predictions.push_back(channel);
++  }
++  hint = std::move(parsed);
++  return true;
++}
++#endif
++
++void NavigationClient::Disconnect()
++{
++#if defined(__linux__) && !defined(__ANDROID__)
++  if (m_socket >= 0)
++    close(m_socket);
++#endif
++  m_socket = -1;
++  m_hint = {};
++}
++
++const NavigationHint& NavigationClient::Read()
++{
++#if defined(__linux__) && !defined(__ANDROID__)
++  if (m_socket < 0)
++  {
++    m_socket = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    if (m_socket < 0)
++      return m_hint;
++
++    sockaddr_un address{};
++    address.sun_family = AF_UNIX;
++    if (m_path.size() >= sizeof(address.sun_path))
++    {
++      Disconnect();
++      return m_hint;
++    }
++    std::memcpy(address.sun_path, m_path.c_str(), m_path.size() + 1);
++    ucred credentials{};
++    socklen_t length = sizeof(credentials);
++    if (connect(m_socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
++        getsockopt(m_socket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) != 0 ||
++        credentials.uid != geteuid())
++    {
++      Disconnect();
++      return m_hint;
++    }
++  }
++
++  // Keep the buffer off the (potentially small) addon thread stack.
++  thread_local std::vector<char> buffer(MAX_PACKET);
++  for (int i = 0; i < 32; ++i)
++  {
++    const auto length = recv(m_socket, buffer.data(), buffer.size(), MSG_TRUNC);
++    if (length < 0 && (errno == EINTR || errno == EAGAIN))
++      break;
++    if (length <= 0)
++    {
++      Disconnect();
++      break;
++    }
++
++    NavigationHint hint;
++    if (static_cast<std::size_t>(length) <= buffer.size() &&
++        ParseNavigationHint({buffer.data(), static_cast<std::size_t>(length)}, m_instance, hint) &&
++        hint.sentMs >= m_hint.sentMs && hint.Fresh(NavigationTimeMs()))
++      m_hint = std::move(hint);
++  }
++  if (!m_hint.Fresh(NavigationTimeMs()))
++    m_hint = {};
++#endif
++  return m_hint;
++}
+diff --git a/src/tvheadend/NavigationClient.h b/src/tvheadend/NavigationClient.h
+new file mode 100644
+index 0000000..dea4f73
+--- /dev/null
++++ b/src/tvheadend/NavigationClient.h
+@@ -0,0 +1,40 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "NavigationHint.h"
++
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace tvheadend
++{
++bool ParseNavigationHint(std::string_view packet, uint32_t instance, NavigationHint& hint);
++
++class NavigationClient
++{
++public:
++  explicit NavigationClient(uint32_t instance, std::string path = "/run/kodi-pvr/navigation.sock")
++    : m_instance(instance), m_path(std::move(path))
++  {
++  }
++  ~NavigationClient();
++  NavigationClient(const NavigationClient&) = delete;
++  NavigationClient& operator=(const NavigationClient&) = delete;
++
++  // Drain queued full-state packets and return the newest unexpired state.
++  const NavigationHint& Read();
++
++private:
++  void Disconnect();
++
++  const uint32_t m_instance;
++  const std::string m_path;
++  int m_socket{-1};
++  NavigationHint m_hint;
++};
++} // namespace tvheadend
+diff --git a/src/tvheadend/NavigationHint.h b/src/tvheadend/NavigationHint.h
+new file mode 100644
+index 0000000..ee4bcd7
+--- /dev/null
++++ b/src/tvheadend/NavigationHint.h
+@@ -0,0 +1,99 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <iterator>
++#include <vector>
++
++namespace tvheadend
++{
++using NavigationClock = std::chrono::steady_clock;
++
++inline int64_t NavigationTimeMs()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             NavigationClock::now().time_since_epoch())
++      .count();
++}
++
++struct NavigationHint
++{
++  // Zero marks a position belonging to another client or instance.
++  std::vector<uint32_t> order;
++  std::vector<uint32_t> predictions;
++  int active{-1};
++  int previous{-1};
++  int64_t sentMs{0};
++
++  bool Fresh(int64_t now) const { return sentMs > 0 && sentMs <= now && now - sentMs < 3000; }
++
++  uint32_t Playing() const { return active < 0 ? 0 : order[active]; }
++
++  std::size_t Distance(uint32_t channel) const
++  {
++    if (active < 0)
++      return 0;
++    const auto position = std::find(order.begin(), order.end(), channel);
++    if (position == order.end())
++      return order.size();
++    const auto index = static_cast<std::size_t>(std::distance(order.begin(), position));
++    const auto current = static_cast<std::size_t>(active);
++    const auto direct = index > current ? index - current : current - index;
++    return std::min(direct, order.size() - direct);
++  }
++};
++
++inline std::vector<uint32_t> RequiredPredictions(const NavigationHint& hint,
++                                                 std::size_t budget,
++                                                 uint32_t playing)
++{
++  const auto expected = hint.Playing();
++  if (playing && playing != expected)
++    return {}; // A tune is in flight, so the published cursor and stream disagree.
++
++  const std::size_t playbackSlots = (playing || expected) ? 1 : 0;
++  const auto count = std::min(hint.predictions.size(), budget - playbackSlots);
++  return {hint.predictions.begin(), hint.predictions.begin() + count};
++}
++
++struct NavigationSlot
++{
++  uint32_t channel{0};
++  bool active{false};
++  bool reserved{false};
++  uint64_t lastUsed{0};
++  NavigationClock::time_point released{};
++  bool needsPostTune{false};
++
++  bool Expired(NavigationClock::time_point now, int seconds) const
++  {
++    return channel && !active && !reserved && seconds > 0 &&
++           now - released >= std::chrono::seconds(seconds);
++  }
++};
++
++inline std::size_t RecycleSlot(const std::vector<NavigationSlot>& slots, const NavigationHint& hint)
++{
++  std::size_t victim = slots.size();
++  for (std::size_t i = 0; i < slots.size(); ++i)
++  {
++    const auto& slot = slots[i];
++    if (slot.active || slot.reserved)
++      continue;
++    if (!slot.channel)
++      return i;
++    if (victim == slots.size() ||
++        hint.Distance(slot.channel) > hint.Distance(slots[victim].channel) ||
++        (hint.Distance(slot.channel) == hint.Distance(slots[victim].channel) &&
++         slot.lastUsed < slots[victim].lastUsed))
++      victim = i;
++  }
++  return victim;
++}
++} // namespace tvheadend
