@@ -1,0 +1,89 @@
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -63,6 +63,7 @@
+ #include "video/VideoInfoTag.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
+ #include <iterator>
+ #include <memory>
+ #include <mutex>
+@@ -70,6 +71,20 @@
+ 
+ using namespace std::chrono_literals;
+ 
++namespace
++{
++// PVR recording times describe the estimated end, which can lead the last
++// complete cluster. Leave extra room for the next player loop at high speeds.
++constexpr double RECORDING_EDGE_MARGIN_MS = 10000.0;
++constexpr double RECORDING_EDGE_LOOKAHEAD_MS = 500.0;
++
++double RecordingEdgeGuardMs(int speed)
++{
++  return RECORDING_EDGE_MARGIN_MS +
++         RECORDING_EDGE_LOOKAHEAD_MS * speed / DVD_PLAYSPEED_NORMAL;
++}
++} // namespace
++
+ //------------------------------------------------------------------------------
+ // selection streams
+ //------------------------------------------------------------------------------
+@@ -1422,12 +1437,28 @@
+       UpdatePlayState(0);
+     }
+ 
++    // update player state before checking the recording's estimated end
++    UpdatePlayState(200);
++
++    if (m_playSpeed > DVD_PLAYSPEED_NORMAL && m_State.canseek &&
++        m_item.IsInProgressPVRRecording())
++    {
++      const double endTime = m_State.timeMax + m_Edl.GetTotalCutTime();
++      double position = m_clock.GetClock() + m_State.time_offset;
++      if (m_State.dts != DVD_NOPTS_VALUE)
++        position = std::max(position, m_State.dts + m_State.time_offset);
++
++      if (endTime - DVD_TIME_TO_MSEC(position) <= RecordingEdgeGuardMs(m_playSpeed))
++      {
++        CLog::Log(LOGDEBUG, "VideoPlayer: approaching recording edge, returning to normal speed");
++        SetPlaySpeed(DVD_PLAYSPEED_NORMAL);
++        continue; // Process the speed change before another demux read or catch-up seek.
++      }
++    }
++
+     // handle eventual seeks due to playspeed
+     HandlePlaySpeed();
+ 
+-    // update player state
+-    UpdatePlayState(200);
+-
+     // make sure we run subtitle process here
+     m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
+ 
+@@ -2980,6 +3011,25 @@
+         mode.trickplay = true;
+         mode.sync = true;
+         mode.restore = false;
++
++        if (m_playSpeed > DVD_PLAYSPEED_NORMAL && m_State.canseek &&
++            m_item.IsInProgressPVRRecording())
++        {
++          const double endTime = m_State.timeMax + m_Edl.GetTotalCutTime();
++          const double clockTime = DVD_TIME_TO_MSEC(m_clock.GetClock() + m_State.time_offset);
++          double position = std::max(iTime, clockTime);
++          if (m_State.dts != DVD_NOPTS_VALUE)
++           position = std::max<double>(position, DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
++
++          if (endTime - position <= RecordingEdgeGuardMs(m_playSpeed))
++          {
++            const double safeTime = std::max(static_cast<double>(m_State.timeMin),
++                                             endTime - RECORDING_EDGE_MARGIN_MS);
++            mode.time = std::clamp(iTime, static_cast<double>(m_State.timeMin), safeTime);
++            mode.backward = true;
++            CLog::Log(LOGDEBUG, "VideoPlayer: recording-edge resync target {} ms", mode.time);
++          }
++        }
+         m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+       }
+ 

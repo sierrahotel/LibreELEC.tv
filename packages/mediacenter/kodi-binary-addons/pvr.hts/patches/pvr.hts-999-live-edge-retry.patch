@@ -1,0 +1,29 @@
+--- a/src/tvheadend/HTSPVFS.cpp
++++ b/src/tvheadend/HTSPVFS.cpp
+@@ -105,9 +105,10 @@
+   if (!m_fileId)
+     return -1;
+ 
+-  /* Tvheadend may briefly return 0 bytes when playing an in-progress recording at end-of-file
+-     we'll retry 50 times with 10ms pauses (~500ms) before giving up */
+-  int tries = inprogress ? 50 : 1;
++  // An in-progress recording can temporarily return no bytes at its write edge.
++  constexpr int liveReadAttempts = 100; // Includes the initial read.
++  constexpr auto liveReadDelay = std::chrono::milliseconds(50);
++  const int tries = inprogress ? liveReadAttempts : 1;
+   int64_t read = 0;
+ 
+   for (int i = 1; i <= tries; i++)
+@@ -118,8 +119,10 @@
+       m_offset += read;
+       return read;
+     }
+-    else if (i < tries)
+-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    if (read < 0)
++      return read;
++    if (i < tries)
++      std::this_thread::sleep_for(liveReadDelay);
+   }
+   Logger::Log(LogLevel::LEVEL_DEBUG, "vfs read failed after %d attempts", tries);
+   return read;
