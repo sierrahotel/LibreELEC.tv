@@ -30,7 +30,7 @@ index cec7e6d..cfee3bc 100644
                  src/tvheadend/HTSPConnection.cpp
                  src/tvheadend/HTSPDemuxer.h
 diff --git a/src/Tvheadend.cpp b/src/Tvheadend.cpp
-index 2d10053..cb3c0c1 100644
+index 2d10053..fcf1979 100644
 --- a/src/Tvheadend.cpp
 +++ b/src/Tvheadend.cpp
 @@ -7,6 +7,9 @@
@@ -205,7 +205,7 @@ index 2d10053..cb3c0c1 100644
    TriggerChannelUpdate();
  }
  
-@@ -2887,191 +2875,379 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
+@@ -2887,191 +2875,475 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
    return number++;
  }
  
@@ -262,27 +262,57 @@ index 2d10053..cb3c0c1 100644
 +    return;
 +  const auto now = NavigationClock::now();
 +  if (hint.active != m_hint.active || hint.order != m_hint.order ||
-+      hint.predictions != m_hint.predictions)
++      hint.predictions != m_hint.predictions || hint.direction != m_hint.direction)
 +  {
 +    m_retryAfter.clear();
++    m_predictionBackoff.clear();
 +    m_expiredPredictions.clear(); // Actual navigation rearms predictions; heartbeats do not.
 +  }
 +  m_hint = hint;
++
++  const bool localPlayback = m_playingLiveStream.load();
++  const auto playing = localPlayback ? m_dmx_active.load()->GetChannelId() : 0;
++  // Reconcile slots before planning, so closed streams cannot consume the budget.
++  for (std::size_t i = 0; i < m_slots.size(); ++i)
++  {
++    if (!m_slots[i].active && !m_slots[i].busy && m_dmx[i]->GetChannelId() != m_slots[i].channel)
++      m_slots[i] = {};
++  }
++  auto eligible = hint;
++  eligible.predictions.erase(
++      std::remove_if(eligible.predictions.begin(), eligible.predictions.end(), [&](auto channel) {
++        const auto retry = m_retryAfter.find(channel);
++        return m_expiredPredictions.count(channel) ||
++               (retry != m_retryAfter.end() && retry->second > now);
++      }), eligible.predictions.end());
++  const auto required = RankedWarmChannels(m_slots, eligible, playing);
++  const auto desiredWeight = [&](const auto& slot) -> uint32_t {
++    if (slot.previous)
++      return SUBSCRIPTION_WEIGHT_PREVIOUS;
++    uint32_t weight = SUBSCRIPTION_WEIGHT_PRETUNING;
++    for (const auto channel : required)
++    {
++      const auto previous = std::find_if(m_slots.begin(), m_slots.end(), [&](const auto& other) {
++        return other.previous && other.channel == channel;
++      });
++      if (previous != m_slots.end())
++        continue;
++      if (slot.channel == channel)
++        return weight;
++      --weight;
++    }
++    return SUBSCRIPTION_WEIGHT_POSTTUNING; // Pending replacement or a stale cursor.
++  };
++  const auto backoff = [&](uint32_t channel) {
++    auto& delay = m_predictionBackoff[channel];
++    delay = delay ? std::min(delay * 2, 30) : 2;
++    m_retryAfter[channel] = NavigationClock::now() + std::chrono::seconds(delay);
++  };
  
 -  /* Consult the predictive tuning helper for which channel
 -   * should be predictably tuned next */
 -  uint32_t predictedChannelId =
 -      m_channelTuningPredictor.PredictNextChannelId(fromChannelId, toChannelId);
-+  const bool localPlayback = m_playingLiveStream.load();
-+  const auto playing = localPlayback ? m_dmx_active.load()->GetChannelId() : 0;
-+  const auto previous = std::find_if(m_slots.begin(), m_slots.end(),
-+                                     [](const auto& slot) { return slot.previous; });
-+  const auto required = RequiredPredictions(
-+      hint, m_dmx.size(), playing, previous == m_slots.end() ? 0 : previous->channel);
- 
--  if (predictedChannelId != predictivetune::CHANNEL_ID_NONE)
--    TuneOnOldest(predictedChannelId);
--}
 +  for (std::size_t i = 0; i < m_dmx.size(); ++i)
 +  {
 +    auto& slot = m_slots[i];
@@ -290,11 +320,17 @@ index 2d10053..cb3c0c1 100644
 +    if (slot.active)
 +      continue;
  
+-  if (predictedChannelId != predictivetune::CHANNEL_ID_NONE)
+-    TuneOnOldest(predictedChannelId);
+-}
++    if (demux->GetChannelId() != slot.channel)
++      slot = {};
+ 
 -bool CTvheadend::OpenLiveStream(const kodi::addon::PVRChannel& chn)
 -{
 -  HTSPDemuxer* oldest = m_dmx[0];
-+    if (demux->GetChannelId() != slot.channel)
-+      slot = {};
++    if (!slot.channel)
++      continue;
  
 -  if (m_dmx.size() == 1)
 -  {
@@ -302,9 +338,6 @@ index 2d10053..cb3c0c1 100644
 -    m_playingLiveStream = oldest->Open(chn.GetUniqueId(), SUBSCRIPTION_WEIGHT_SERVERCONF);
 -    m_dmx_active = oldest;
 -    return m_playingLiveStream;
-+    if (!slot.channel)
-+      continue;
-+
 +    const bool reserved = (!localPlayback && slot.channel == hint.Playing()) ||
 +                          std::find(required.begin(), required.end(), slot.channel) != required.end();
 +    if (slot.reserved != reserved)
@@ -355,11 +388,17 @@ index 2d10053..cb3c0c1 100644
 +  {
 +    auto& slot = m_slots[i];
 +    auto* demux = m_dmx[i];
-+    if (!slot.StreamStalled(now, demux->GetRecoveryTime(), m_settings->GetStreamStalledThreshold()) ||
-+        demux->IsPaused())
++    if (!slot.active || slot.busy || demux->IsPaused())
++      continue;
++    if (!demux->HasInputFailure() && demux->GetLastDataTime() != NavigationClock::time_point{})
++      slot.recovering = false;
++    const bool failed = demux->HasInputFailure() && !slot.recovering;
++    if (!failed && !slot.StreamStalled(now, demux->GetRecoveryTime(),
++                                      m_settings->GetStreamStalledThreshold()))
 +      continue;
  
 -        PredictiveTune(prevId, chn.GetUniqueId());
++    slot.recovering = true;
 +    const auto channel = slot.channel;
 +    Logger::Log(LogLevel::LEVEL_WARNING, "navigation restarting stalled foreground channel %u", channel);
 +    bool opened;
@@ -374,11 +413,7 @@ index 2d10053..cb3c0c1 100644
 +      slot.activated = NavigationClock::now();
 +      if (opened)
          m_streamchange = true;
--      }
--
--      m_playingLiveStream = true;
--      return true;
-     }
++    }
 +    else if (opened)
 +    {
 +      slot.reserved = false;
@@ -389,49 +424,86 @@ index 2d10053..cb3c0c1 100644
 +      slot = {};
 +    return;
 +  }
- 
--    if (dmx->GetLastUse() < oldest->GetLastUse())
--      oldest = dmx;
++
++  // Failed background streams are not ready caches. Let the previous channel
++  // retain its registration; others back off without visible notifications.
 +  for (std::size_t i = 0; i < m_slots.size(); ++i)
 +  {
 +    auto& slot = m_slots[i];
-+    if (slot.needsPostTune)
++    if (!slot.channel || slot.active || slot.previous || slot.busy)
++      continue;
++    if (m_dmx[i]->HasInputFailure())
++    {
++      backoff(slot.channel);
++      Logger::Log(LogLevel::LEVEL_DEBUG, "navigation backing off unavailable channel %u", slot.channel);
++      {
++        NavigationOperation operation(poolLock, slot, m_poolChanged);
++        m_dmx[i]->Close();
+       }
++      slot = {};
++      return;
++    }
++    if (m_dmx[i]->GetLastDataTime() != NavigationClock::time_point{})
++      m_predictionBackoff.erase(slot.channel);
++  }
+ 
+-      m_playingLiveStream = true;
+-      return true;
++  // Raise the previous channel before admitting predictions. Re-rank every warm
++  // stream, including older retained neighbours, without renewing its expiry.
++  std::size_t update = m_slots.size();
++  uint32_t highest = 0;
++  for (std::size_t i = 0; i < m_slots.size(); ++i)
++  {
++    const auto& slot = m_slots[i];
++    if (!slot.channel || slot.active || slot.busy)
++      continue;
++    const auto weight = desiredWeight(slot);
++    if ((slot.needsPostTune || m_dmx[i]->GetWeight() != weight) &&
++        (update == m_slots.size() || weight > highest))
++    {
++      update = i;
++      highest = weight;
+     }
++  }
++  if (update != m_slots.size())
++  {
++    auto& slot = m_slots[update];
++    {
++      NavigationOperation operation(poolLock, slot, m_poolChanged);
++      if (slot.needsPostTune && m_dmx[update]->IsPaused())
++        m_dmx[update]->Speed(1000);
++      m_dmx[update]->Weight(highest);
++    }
++    slot.needsPostTune = false;
++    if (std::any_of(m_slots.begin(), m_slots.end(), [&](const auto& other) {
++          return other.active && other.channel == slot.channel;
++        }))
 +    {
 +      {
 +        NavigationOperation operation(poolLock, slot, m_poolChanged);
-+        if (m_dmx[i]->IsPaused())
-+          m_dmx[i]->Speed(1000);
-+        m_dmx[i]->Weight(SUBSCRIPTION_WEIGHT_POSTTUNING);
++        m_dmx[update]->Close();
 +      }
-+      slot.needsPostTune = false;
-+      // A foreground request for this busy channel may have opened a different
-+      // slot. Keep that active stream and retire the duplicate warm subscription.
-+      if (std::any_of(m_slots.begin(), m_slots.end(), [&](const auto& other) {
-+            return other.active && other.channel == slot.channel;
-+          }))
-+      {
-+        {
-+          NavigationOperation operation(poolLock, slot, m_poolChanged);
-+          m_dmx[i]->Close();
-+        }
-+        slot = {};
-+      }
-+      return;
++      slot = {};
 +    }
++    return;
++  }
+ 
+-    if (dmx->GetLastUse() < oldest->GetLastUse())
+-      oldest = dmx;
++  // Healthy warm playback and normal cold startup do not wait for first media.
++  // Only known input failures/recovery defer new subscriptions, not maintenance.
++  if (localPlayback)
++  {
++    const auto active = std::find(m_dmx.begin(), m_dmx.end(), m_dmx_active.load()) - m_dmx.begin();
++    if (m_dmx[active]->HasInputFailure() || m_slots[active].recovering)
++      return;
    }
  
 -  /* If we don't have an existing subscription for the channel we create one
 -   * on the oldest demuxer */
 -  Logger::Log(LogLevel::LEVEL_TRACE, "tuning channel %u on subscription %u",
 -              m_channels[chn.GetUniqueId()].GetNum(), oldest->GetSubscriptionId());
-+  // Do not spend scarce upstream workers on new predictions while the foreground
-+  // subscription is still waiting for its first media packet. Expiry and recovery
-+  // above continue to run, and other PVR clients can still produce predictions.
-+  if (localPlayback && m_dmx_active.load()->GetLastDataTime() == NavigationClock::time_point{})
-+    return;
- 
--  uint32_t prevId = m_dmx_active->GetChannelId();
--  m_dmx_active->Weight(SUBSCRIPTION_WEIGHT_POSTTUNING);
 +  for (const auto channel : required)
 +  {
 +    if (m_expiredPredictions.count(channel))
@@ -440,23 +512,27 @@ index 2d10053..cb3c0c1 100644
 +                    [channel](const auto& slot) { return slot.channel == channel; }))
 +      continue;
  
--  m_playingLiveStream = oldest->Open(chn.GetUniqueId(), SUBSCRIPTION_WEIGHT_NORMAL);
--  m_dmx_active = oldest;
--  if (m_playingLiveStream)
--    PredictiveTune(prevId, chn.GetUniqueId());
+-  uint32_t prevId = m_dmx_active->GetChannelId();
+-  m_dmx_active->Weight(SUBSCRIPTION_WEIGHT_POSTTUNING);
 +    if (const auto retry = m_retryAfter.find(channel);
 +        retry != m_retryAfter.end() && retry->second > now)
 +      continue;
  
--  return m_playingLiveStream;
+-  m_playingLiveStream = oldest->Open(chn.GetUniqueId(), SUBSCRIPTION_WEIGHT_NORMAL);
+-  m_dmx_active = oldest;
+-  if (m_playingLiveStream)
+-    PredictiveTune(prevId, chn.GetUniqueId());
 +    const std::size_t index = RecycleSlot(m_slots, m_hint);
 +    if (index == m_slots.size())
 +      return;
 +    m_slots[index] = {};
++    NavigationSlot candidate;
++    candidate.channel = channel;
++    const auto predictionWeight = desiredWeight(candidate);
 +    bool opened;
 +    {
 +      NavigationOperation operation(poolLock, m_slots[index], m_poolChanged);
-+      opened = m_dmx[index]->Open(channel, SUBSCRIPTION_WEIGHT_PRETUNING);
++      opened = m_dmx[index]->Open(channel, predictionWeight);
 +    }
 +    if (opened)
 +    {
@@ -470,33 +546,23 @@ index 2d10053..cb3c0c1 100644
 +        m_slots[index] = {channel, false, true, ++m_lastUsed, NavigationClock::now()};
 +    }
 +    else
-+      m_retryAfter[channel] = NavigationClock::now() + 2s;
++      backoff(channel);
 +    return;
 +  }
- }
++}
  
--DEMUX_PACKET* CTvheadend::DemuxRead()
+-  return m_playingLiveStream;
 +void CTvheadend::ReleaseLiveStream()
- {
--  DEMUX_PACKET* pkt = nullptr;
++{
 +  if (!m_playingLiveStream.exchange(false))
 +    return;
- 
--  if (m_streamchange)
++
 +  const auto active = m_dmx_active.load();
 +  const auto index = std::find(m_dmx.begin(), m_dmx.end(), active) - m_dmx.begin();
 +  for (auto& slot : m_slots)
 +    slot.previous = false;
 +  if (m_dmx.size() == 1)
-   {
--    /* when switching to a previously used channel, we have to trigger a stream
--     * change update through kodi. We don't queue that through the dmx packet
--     * buffer, as we really want to use the currently queued packets for
--     * immediate playback. */
--    pkt = kodi::addon::CInstancePVRClient::AllocateDemuxPacket(0);
--    pkt->iStreamId = DEMUX_SPECIALID_STREAMCHANGE;
--    m_streamchange = false;
--    return pkt;
++  {
 +    active->Close();
 +    m_slots[index] = {};
 +  }
@@ -507,12 +573,13 @@ index 2d10053..cb3c0c1 100644
 +    m_slots[index].lastUsed = ++m_lastUsed;
 +    m_slots[index].needsPostTune = true;
 +    m_slots[index].previous = true;
-   }
-+}
++  }
+ }
  
--  for (auto* dmx : m_dmx)
+-DEMUX_PACKET* CTvheadend::DemuxRead()
 +bool CTvheadend::OpenLiveStream(const kodi::addon::PVRChannel& chn)
-+{
+ {
+-  DEMUX_PACKET* pkt = nullptr;
 +  std::unique_lock lock(m_poolMutex);
 +  if (m_dmx.size() == 1)
 +    m_poolChanged.wait(lock, [this] { return !m_slots[0].busy; });
@@ -522,7 +589,8 @@ index 2d10053..cb3c0c1 100644
 +
 +  if (m_playingLiveStream && m_dmx_active.load()->GetChannelId() == channel)
 +    return true;
-+
+ 
+-  if (m_streamchange)
 +  // Reuse the previous channel even if its demotion/recovery is still in flight.
 +  // Other foreground targets can continue to use independent slots immediately.
 +  m_poolChanged.wait(lock, [&] {
@@ -533,6 +601,30 @@ index 2d10053..cb3c0c1 100644
 +  if (m_suspended)
 +    return false;
 +
++  auto tuning = m_hint;
++  const auto target = std::find(tuning.order.begin(), tuning.order.end(), channel);
++  if (target != tuning.order.end())
+   {
+-    /* when switching to a previously used channel, we have to trigger a stream
+-     * change update through kodi. We don't queue that through the dmx packet
+-     * buffer, as we really want to use the currently queued packets for
+-     * immediate playback. */
+-    pkt = kodi::addon::CInstancePVRClient::AllocateDemuxPacket(0);
+-    pkt->iStreamId = DEMUX_SPECIALID_STREAMCHANGE;
+-    m_streamchange = false;
+-    return pkt;
++    const auto position = static_cast<int>(std::distance(tuning.order.begin(), target));
++    if (tuning.active >= 0 && tuning.active != position)
++    {
++      const auto forward = (position - tuning.active + tuning.order.size()) % tuning.order.size();
++      const auto backward = tuning.order.size() - forward;
++      if (forward != backward)
++        tuning.direction = forward < backward ? 1 : -1;
++    }
++    tuning.active = position;
+   }
+ 
+-  for (auto* dmx : m_dmx)
 +  ReleaseLiveStream();
 +  m_streamchange = false;
 +  const auto weight = m_dmx.size() == 1 ? SUBSCRIPTION_WEIGHT_SERVERCONF
@@ -549,7 +641,7 @@ index 2d10053..cb3c0c1 100644
 +        return true;
 +      }
 +    }
-+    index = RecycleSlot(m_slots, m_hint);
++    index = RecycleSlot(m_slots, tuning);
 +    if (index == m_slots.size())
 +    {
 +      // Foreground playback can displace predictions, but keeps the return channel.
@@ -558,14 +650,15 @@ index 2d10053..cb3c0c1 100644
 +        if (!slot.busy)
 +          slot.reserved = false;
 +      }
-+      index = RecycleSlot(m_slots, m_hint);
++      index = RecycleSlot(m_slots, tuning);
 +    }
 +    return index != m_slots.size(); // A busy slot may be the only alternative.
 +  });
 +  if (m_suspended)
 +    return false;
 +
-+  if (m_dmx[index]->GetChannelId() == channel)
++  const bool recovering = m_dmx[index]->GetChannelId() == channel && m_dmx[index]->HasInputFailure();
++  if (m_dmx[index]->GetChannelId() == channel && !recovering)
    {
 -    if (dmx == m_dmx_active)
 -      pkt = dmx->Read();
@@ -581,9 +674,11 @@ index 2d10053..cb3c0c1 100644
 +    m_slots[index] = {};
 +    if (!m_dmx[index]->Open(channel, weight))
 +      return false;
-+  }
+   }
+-  return pkt;
 +  m_slots[index] = {channel, true, false, ++m_lastUsed, {}};
 +  m_slots[index].activated = NavigationClock::now();
++  m_slots[index].recovering = recovering;
 +  m_dmx_active = m_dmx[index];
 +  m_playingLiveStream = true;
 +  return true;
@@ -597,8 +692,7 @@ index 2d10053..cb3c0c1 100644
 +    if (packet)
 +      packet->iStreamId = DEMUX_SPECIALID_STREAMCHANGE;
 +    return packet;
-   }
--  return pkt;
++  }
 +  return m_dmx_active.load()->Read();
  }
  
@@ -685,7 +779,7 @@ index 2d10053..cb3c0c1 100644
  
    std::lock_guard<std::recursive_mutex> lock(m_mutex);
 diff --git a/src/Tvheadend.h b/src/Tvheadend.h
-index 1a57b84..8047803 100644
+index 1a57b84..1b43e3f 100644
 --- a/src/Tvheadend.h
 +++ b/src/Tvheadend.h
 @@ -15,10 +15,10 @@ extern "C"
@@ -736,7 +830,7 @@ index 1a57b84..8047803 100644
  
    /*
     * VFS (pass-thru)
-@@ -267,10 +273,23 @@ public:
+@@ -267,10 +273,24 @@ public:
    tvheadend::HTSPConnection* m_conn;
  
    std::vector<tvheadend::HTSPDemuxer*> m_dmx;
@@ -750,6 +844,7 @@ index 1a57b84..8047803 100644
 +  std::vector<tvheadend::NavigationSlot> m_slots;
 +  tvheadend::NavigationHint m_hint;
 +  std::map<uint32_t, tvheadend::NavigationClock::time_point> m_retryAfter;
++  std::map<uint32_t, int> m_predictionBackoff;
 +  std::set<uint32_t> m_expiredPredictions;
 +  uint64_t m_lastUsed{0};
 +  bool m_suspended{false};
@@ -763,7 +858,7 @@ index 1a57b84..8047803 100644
  
    HTSPMessageQueue m_queue;
  
-@@ -279,8 +298,6 @@ public:
+@@ -279,8 +299,6 @@ public:
    tvheadend::entity::Recordings m_recordings;
    tvheadend::entity::Schedules m_schedules;
  
@@ -772,7 +867,7 @@ index 1a57b84..8047803 100644
    tvheadend::SHTSPEventList m_events;
  
    tvheadend::utilities::AsyncState m_asyncState;
-@@ -290,6 +307,6 @@ public:
+@@ -290,6 +308,6 @@ public:
  
    int m_epgMaxDays;
  
@@ -797,19 +892,29 @@ index 8f82a71..07bc6b2 100644
    std::string GetWebURL(const char* fmt, ...) const;
  
 diff --git a/src/tvheadend/HTSPDemuxer.cpp b/src/tvheadend/HTSPDemuxer.cpp
-index fb8716c..a91bf11 100644
+index fb8716c..e9cb176 100644
 --- a/src/tvheadend/HTSPDemuxer.cpp
 +++ b/src/tvheadend/HTSPDemuxer.cpp
-@@ -110,6 +110,8 @@ bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
+@@ -97,7 +97,7 @@ void HTSPDemuxer::Abort0()
+ }
+ 
+ 
+-bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
++bool HTSPDemuxer::Open(uint32_t channelId, uint32_t weight)
+ {
+   std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
+   Logger::Log(LogLevel::LEVEL_DEBUG, "demux open");
+@@ -110,6 +110,9 @@ bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
    time_t lastPkt = m_lastPkt.load();
    m_lastUse.store(std::time(nullptr));
    m_lastPkt = 0;
 +  m_lastDataMs = 0;
 +  m_lastResumeMs = 0;
++  m_inputUnavailable = false;
    m_subscription.SendSubscribe(lock, channelId, weight);
  
    /* Reset status */
-@@ -149,15 +151,8 @@ DEMUX_PACKET* HTSPDemuxer::Read()
+@@ -149,15 +152,8 @@ DEMUX_PACKET* HTSPDemuxer::Read()
    }
    Logger::Log(LogLevel::LEVEL_TRACE, "demux read nothing");
  
@@ -827,7 +932,7 @@ index fb8716c..a91bf11 100644
    return m_demuxPktHdl.AllocateDemuxPacket(0);
  }
  
-@@ -268,6 +263,8 @@ void HTSPDemuxer::Speed(int speed)
+@@ -268,6 +264,8 @@ void HTSPDemuxer::Speed(int speed)
    {
      speed = SPEED_NORMAL;
      m_lastPkt = 0;
@@ -836,16 +941,50 @@ index fb8716c..a91bf11 100644
    }
  
    if ((speed != m_requestedSpeed || speed == 0) && m_actualSpeed == m_subscription.GetSpeed())
-@@ -597,6 +594,7 @@ void HTSPDemuxer::ParseMuxPacket(htsmsg_t* m)
+@@ -295,7 +293,7 @@ void HTSPDemuxer::FillBuffer(bool mode)
+   m_requestedSpeed = speed;
+ }
+ 
+-void HTSPDemuxer::Weight(enum eSubscriptionWeight weight)
++void HTSPDemuxer::Weight(uint32_t weight)
+ {
+   std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
+ 
+@@ -447,7 +445,14 @@ bool HTSPDemuxer::ProcessMessage(const std::string& method, htsmsg_t* m)
+   if (method == "muxpkt")
+     ParseMuxPacket(m);
+   else if (method == "subscriptionStatus")
++  {
+     m_subscription.ParseSubscriptionStatus(m);
++    if (m_subscription.HasInputFailure())
++    {
++      m_inputUnavailable = true;
++      m_lastDataMs = 0;
++    }
++  }
+   else if (method == "queueStatus")
+     ParseQueueStatus(m);
+   else if (method == "signalStatus")
+@@ -597,6 +602,8 @@ void HTSPDemuxer::ParseMuxPacket(htsmsg_t* m)
        // first paket for this subscription
        m_startTime = std::time(nullptr);
      }
 +    m_lastDataMs = NavigationTimeMs();
++    m_inputUnavailable = false;
      m_pktBuffer.Push(pkt);
  
      // Process RDS data, if present.
+@@ -872,6 +879,8 @@ void HTSPDemuxer::ParseSourceInfo(htsmsg_t* m)
+ 
+ void HTSPDemuxer::ParseSubscriptionStop(htsmsg_t*)
+ {
++  m_inputUnavailable = true;
++  m_lastDataMs = 0;
+ }
+ 
+ void HTSPDemuxer::ParseSubscriptionSkip(htsmsg_t* m)
 diff --git a/src/tvheadend/HTSPDemuxer.h b/src/tvheadend/HTSPDemuxer.h
-index 5993852..8e81e8a 100644
+index 5993852..e913616 100644
 --- a/src/tvheadend/HTSPDemuxer.h
 +++ b/src/tvheadend/HTSPDemuxer.h
 @@ -22,6 +22,7 @@ extern "C"
@@ -856,7 +995,27 @@ index 5993852..8e81e8a 100644
  #include "status/DescrambleInfo.h"
  #include "status/Quality.h"
  #include "status/SourceInfo.h"
-@@ -80,6 +81,15 @@ public:
+@@ -58,7 +59,7 @@ public:
+   void RebuildState();
+ 
+   bool Open(uint32_t channelId,
+-            tvheadend::eSubscriptionWeight weight = tvheadend::SUBSCRIPTION_WEIGHT_NORMAL);
++            uint32_t weight = tvheadend::SUBSCRIPTION_WEIGHT_NORMAL);
+   void Close();
+   DEMUX_PACKET* Read();
+   void Trim();
+@@ -67,7 +68,9 @@ public:
+   bool Seek(double time, bool backwards, double& startpts);
+   void Speed(int speed);
+   void FillBuffer(bool mode);
+-  void Weight(tvheadend::eSubscriptionWeight weight);
++  void Weight(uint32_t weight);
++  uint32_t GetWeight() const { return m_subscription.GetWeight(); }
++  bool HasInputFailure() const { return m_inputUnavailable.load(); }
+ 
+   PVR_ERROR CurrentStreams(std::vector<kodi::addon::PVRStreamProperties>& streams);
+   PVR_ERROR CurrentSignal(kodi::addon::PVRSignalStatus& sig);
+@@ -80,6 +83,15 @@ public:
    uint32_t GetSubscriptionId() const;
    uint32_t GetChannelId() const;
    time_t GetLastUse() const;
@@ -872,12 +1031,13 @@ index 5993852..8e81e8a 100644
    bool IsPaused() const;
  
    /**
-@@ -128,6 +138,8 @@ private:
+@@ -128,6 +140,9 @@ private:
    tvheadend::Subscription m_subscription;
    std::atomic<time_t> m_lastUse;
    std::atomic<time_t> m_lastPkt;
 +  std::atomic<int64_t> m_lastDataMs{0};
 +  std::atomic<int64_t> m_lastResumeMs{0};
++  std::atomic<bool> m_inputUnavailable{false};
    std::atomic<time_t> m_startTime;
    uint32_t m_rdsIdx;
    std::unique_ptr<utilities::RDSExtractor> m_rdsExtractor;
@@ -938,10 +1098,10 @@ index 418931e..dfa6019 100644
    bool m_bAutorecUseRegEx;
 diff --git a/src/tvheadend/NavigationClient.cpp b/src/tvheadend/NavigationClient.cpp
 new file mode 100644
-index 0000000..cfd1e2a
+index 0000000..87f0d37
 --- /dev/null
 +++ b/src/tvheadend/NavigationClient.cpp
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,153 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -1012,10 +1172,17 @@ index 0000000..cfd1e2a
 +    parsed.order.push_back(entry[0].GetInt64() == instance ? entry[1].GetUint() : 0);
 +  }
 +
++  bool first = true;
 +  for (const auto& target : json["predictions"].GetArray())
 +  {
 +    if (parsed.active < 0 || !validPosition(target, false) || target.GetInt() == parsed.active)
 +      return false;
++    if (first && !order.Empty())
++    {
++      const auto forward = (target.GetInt() - parsed.active + order.Size()) % order.Size();
++      parsed.direction = forward <= order.Size() / 2 ? 1 : -1;
++      first = false;
++    }
 +    const auto channel = parsed.order[target.GetInt()];
 +    if (channel && std::find(parsed.predictions.begin(), parsed.predictions.end(), channel) ==
 +                       parsed.predictions.end())
@@ -1136,10 +1303,10 @@ index 0000000..dea4f73
 +} // namespace tvheadend
 diff --git a/src/tvheadend/NavigationHint.h b/src/tvheadend/NavigationHint.h
 new file mode 100644
-index 0000000..ab72771
+index 0000000..f2b1ed9
 --- /dev/null
 +++ b/src/tvheadend/NavigationHint.h
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,190 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -1172,6 +1339,7 @@ index 0000000..ab72771
 +  int active{-1};
 +  int previous{-1};
 +  int64_t sentMs{0};
++  int direction{1}; // Last hop, derived from Kodi's first (unfiltered) prediction.
 +
 +  bool Fresh(int64_t now) const { return sentMs > 0 && sentMs <= now && now - sentMs < 3000; }
 +
@@ -1188,6 +1356,23 @@ index 0000000..ab72771
 +    const auto current = static_cast<std::size_t>(active);
 +    const auto direct = index > current ? index - current : current - index;
 +    return std::min(direct, order.size() - direct);
++  }
++
++  bool Nearer(uint32_t a, uint32_t b) const
++  {
++    if (Distance(a) != Distance(b))
++      return Distance(a) < Distance(b);
++    if (active < 0 || order.empty())
++      return false;
++    const auto along = [&](uint32_t channel) {
++      const auto pos = std::find(order.begin(), order.end(), channel);
++      if (pos == order.end())
++        return false;
++      const auto forward = (std::distance(order.begin(), pos) - active + order.size()) % order.size();
++      return direction > 0 ? forward <= order.size() - forward
++                           : forward >= order.size() - forward;
++    };
++    return along(a) && !along(b);
 +  }
 +};
 +
@@ -1230,6 +1415,7 @@ index 0000000..ab72771
 +  bool busy{false}; // A background network operation owns this demuxer.
 +  NavigationClock::time_point activated{};
 +  bool previous{false}; // The most recently released playback stream, until expiry.
++  bool recovering{false}; // Cleared by media from the reopened subscription.
 +
 +  bool StreamStalled(NavigationClock::time_point now,
 +                     NavigationClock::time_point lastData,
@@ -1246,6 +1432,51 @@ index 0000000..ab72771
 +  }
 +};
 +
++// Only existing warm channels and Kodi's two prediction candidates participate.
++// Never tune extra channels merely to fill gaps in the retained neighbourhood.
++inline std::vector<uint32_t> RankedWarmChannels(const std::vector<NavigationSlot>& slots,
++                                               const NavigationHint& hint,
++                                               uint32_t playing)
++{
++  const auto foreground = playing ? playing : hint.Playing();
++  std::vector<uint32_t> candidates;
++  uint32_t previous = 0;
++  const auto append = [&](uint32_t channel) {
++    if (channel && channel != foreground &&
++        std::find(candidates.begin(), candidates.end(), channel) == candidates.end())
++      candidates.push_back(channel);
++  };
++  for (const auto& slot : slots)
++  {
++    if (slot.previous)
++      previous = slot.channel;
++    if (!slot.active)
++      append(slot.channel);
++  }
++  if (!playing || playing == hint.Playing())
++  {
++    for (auto channel : RequiredPredictions(hint, slots.size(), playing, previous))
++      append(channel);
++  }
++  std::stable_sort(candidates.begin(), candidates.end(), [&](auto a, auto b) {
++    if (a == previous || b == previous)
++      return a == previous && b != previous;
++    if (hint.Nearer(a, b) || hint.Nearer(b, a))
++      return hint.Nearer(a, b);
++    const auto lastUsed = [&](uint32_t channel) {
++      const auto slot = std::find_if(slots.begin(), slots.end(), [channel](const auto& item) {
++        return item.channel == channel;
++      });
++      return slot == slots.end() ? uint64_t{0} : slot->lastUsed;
++    };
++    return lastUsed(a) > lastUsed(b); // Retained channels outside the current snapshot.
++  });
++  const auto capacity = slots.size() - (foreground && !slots.empty() ? 1 : 0);
++  if (candidates.size() > capacity)
++    candidates.resize(capacity);
++  return candidates;
++}
++
 +inline std::size_t RecycleSlot(const std::vector<NavigationSlot>& slots, const NavigationHint& hint)
 +{
 +  std::size_t victim = slots.size();
@@ -1257,8 +1488,9 @@ index 0000000..ab72771
 +    if (!slot.channel)
 +      return i;
 +    if (victim == slots.size() ||
-+        hint.Distance(slot.channel) > hint.Distance(slots[victim].channel) ||
-+        (hint.Distance(slot.channel) == hint.Distance(slots[victim].channel) &&
++        hint.Nearer(slots[victim].channel, slot.channel) ||
++        (!hint.Nearer(slot.channel, slots[victim].channel) &&
++         !hint.Nearer(slots[victim].channel, slot.channel) &&
 +         slot.lastUsed < slots[victim].lastUsed))
 +      victim = i;
 +  }
@@ -1314,3 +1546,76 @@ index 0000000..3bc2795
 +  std::condition_variable& m_changed;
 +};
 +} // namespace tvheadend
+diff --git a/src/tvheadend/Subscription.cpp b/src/tvheadend/Subscription.cpp
+index d2b2d67..6df3a90 100644
+--- a/src/tvheadend/Subscription.cpp
++++ b/src/tvheadend/Subscription.cpp
+@@ -231,21 +231,15 @@ void Subscription::SendWeight(std::unique_lock<std::recursive_mutex>& lock, uint
+ 
+ void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
+ {
+-  /* Not for preTuning and postTuning subscriptions */
+-  if (GetWeight() == static_cast<uint32_t>(SUBSCRIPTION_WEIGHT_PRETUNING) ||
+-      GetWeight() == static_cast<uint32_t>(SUBSCRIPTION_WEIGHT_POSTTUNING))
+-  {
+-    SetState(SUBSCRIPTION_PREPOSTTUNING);
+-    return;
+-  }
+-
+   const char* status = htsmsg_get_str(m, "status");
+   const char* error = htsmsg_get_str(m, "subscriptionError");
+ 
+   /* This field is absent when everything is fine */
+-  if (error)
++  if (error || (status && status[0]))
+   {
+-    if (!std::strcmp("badSignal", error))
++    if (!error)
++      SetState(SUBSCRIPTION_UNKNOWN);
++    else if (!std::strcmp("badSignal", error))
+       SetState(SUBSCRIPTION_NOSIGNAL);
+     else if (!std::strcmp("scrambled", error))
+       SetState(SUBSCRIPTION_SCRAMBLED);
+@@ -261,12 +255,21 @@ void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
+       SetState(SUBSCRIPTION_UNKNOWN);
+ 
+     /* Show an OSD message */
+-    ShowStateNotification();
++    // Keep real status for every background rank, without foreground OSD warnings.
++    if (GetWeight() == SUBSCRIPTION_WEIGHT_NORMAL || GetWeight() == SUBSCRIPTION_WEIGHT_SERVERCONF)
++      ShowStateNotification();
+   }
+   else
+     SetState(SUBSCRIPTION_RUNNING);
+ }
+ 
++bool Subscription::HasInputFailure() const
++{
++  const auto state = GetState();
++  return state != SUBSCRIPTION_STOPPED && state != SUBSCRIPTION_STARTING &&
++         state != SUBSCRIPTION_RUNNING && state != SUBSCRIPTION_PREPOSTTUNING;
++}
++
+ void Subscription::ShowStateNotification()
+ {
+   if (GetState() == SUBSCRIPTION_NOFREEADAPTER)
+diff --git a/src/tvheadend/Subscription.h b/src/tvheadend/Subscription.h
+index 6b989b7..a481b23 100644
+--- a/src/tvheadend/Subscription.h
++++ b/src/tvheadend/Subscription.h
+@@ -27,6 +27,7 @@ class HTSPConnection;
+ enum eSubscriptionWeight
+ {
+   SUBSCRIPTION_WEIGHT_NORMAL = 100,
++  SUBSCRIPTION_WEIGHT_PREVIOUS = 50,
+   SUBSCRIPTION_WEIGHT_PRETUNING = 40,
+   SUBSCRIPTION_WEIGHT_POSTTUNING = 30,
+   SUBSCRIPTION_WEIGHT_SERVERCONF = 0,
+@@ -105,6 +106,7 @@ public:
+    * @param m message containing the status field
+    */
+   void ParseSubscriptionStatus(htsmsg_t* m);
++  bool HasInputFailure() const;
+ 
+   /**
+    * Use the specified profile for all new subscriptions
