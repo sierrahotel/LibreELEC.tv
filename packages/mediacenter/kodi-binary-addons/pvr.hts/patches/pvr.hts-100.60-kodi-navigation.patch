@@ -30,7 +30,7 @@ index cec7e6d..cfee3bc 100644
                  src/tvheadend/HTSPConnection.cpp
                  src/tvheadend/HTSPDemuxer.h
 diff --git a/src/Tvheadend.cpp b/src/Tvheadend.cpp
-index 2d10053..cfb9d5d 100644
+index 2d10053..a92188b 100644
 --- a/src/Tvheadend.cpp
 +++ b/src/Tvheadend.cpp
 @@ -7,6 +7,9 @@
@@ -205,7 +205,7 @@ index 2d10053..cfb9d5d 100644
    TriggerChannelUpdate();
  }
  
-@@ -2887,191 +2875,479 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
+@@ -2887,191 +2875,488 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
    return number++;
  }
  
@@ -306,9 +306,10 @@ index 2d10053..cfb9d5d 100644
 +    }
 +    return SUBSCRIPTION_WEIGHT_POSTTUNING; // Pending replacement or a stale cursor.
 +  };
-+  const auto backoff = [&](uint32_t channel) {
++  const auto backoff = [&](uint32_t channel, bool blocked = false) {
 +    auto& delay = m_predictionBackoff[channel];
-+    delay = delay ? std::min(delay * 2, 30) : 2;
++    delay = blocked ? std::max(30, std::min(delay * 2, 300))
++                    : (delay ? std::min(delay * 2, 30) : 2);
 +    m_retryAfter[channel] = NavigationClock::now() + std::chrono::seconds(delay);
 +  };
  
@@ -393,18 +394,23 @@ index 2d10053..cfb9d5d 100644
 +    auto* demux = m_dmx[i];
 +    if (!slot.active || slot.busy || demux->IsPaused())
 +      continue;
-+    if (!demux->HasInputFailure() && demux->GetLastDataTime() != NavigationClock::time_point{})
++    const auto input = demux->GetInputStatus();
++    if (!input.HasProblem() && !input.unavailable &&
++        input.lastData != NavigationClock::time_point{})
 +      slot.recovering = false;
-+    const bool failed = demux->HasInputFailure() && !slot.recovering;
-+    if (!failed && !slot.StreamStalled(now, demux->GetRecoveryTime(),
-+                                      m_settings->GetStreamStalledThreshold()))
++    // Tvheadend can reschedule recoverable/unknown conditions itself. Error
++    // messages do not override the media/grace deadline or force immediate RPCs.
++    if (input.Blocked() || !slot.StreamStalled(now, input.RecoveryTime(),
++                                             m_settings->GetStreamStalledThreshold()))
 +      continue;
  
 -        PredictiveTune(prevId, chn.GetUniqueId());
 +    slot.recovering = true;
 +    const auto channel = slot.channel;
-+    Logger::Log(LogLevel::LEVEL_WARNING, "navigation restarting foreground channel %u after %s",
-+                channel, failed ? "input failure" : "stall timeout");
++    Logger::Log(LogLevel::LEVEL_WARNING,
++                "navigation restarting foreground channel %u after %s (%s: %s)", channel,
++                input.HasProblem() ? "unresolved input condition" : "stall timeout",
++                InputConditionName(input.condition), input.reason.c_str());
 +    bool opened;
 +    {
 +      NavigationOperation operation(poolLock, slot, m_poolChanged);
@@ -436,9 +442,10 @@ index 2d10053..cfb9d5d 100644
 +    auto& slot = m_slots[i];
 +    if (!slot.channel || slot.active || slot.previous || slot.busy)
 +      continue;
-+    if (m_dmx[i]->HasInputFailure())
++    const auto input = m_dmx[i]->GetInputStatus();
++    if (input.BackgroundRecoveryDue(now, m_settings->GetStreamStalledThreshold()))
 +    {
-+      backoff(slot.channel);
++      backoff(slot.channel, input.Blocked());
 +      Logger::Log(LogLevel::LEVEL_DEBUG, "navigation backing off unavailable channel %u", slot.channel);
 +      {
 +        NavigationOperation operation(poolLock, slot, m_poolChanged);
@@ -447,7 +454,7 @@ index 2d10053..cfb9d5d 100644
 +      slot = {};
 +      return;
 +    }
-+    if (m_dmx[i]->GetLastDataTime() != NavigationClock::time_point{})
++    if (!input.HasProblem() && !input.unavailable && input.lastData != NavigationClock::time_point{})
 +      m_predictionBackoff.erase(slot.channel);
 +  }
  
@@ -500,7 +507,9 @@ index 2d10053..cfb9d5d 100644
 +  if (localPlayback)
 +  {
 +    const auto active = std::find(m_dmx.begin(), m_dmx.end(), m_dmx_active.load()) - m_dmx.begin();
-+    if (m_dmx[active]->HasInputFailure() || m_slots[active].recovering)
++    const auto input = m_dmx[active]->GetInputStatus();
++    if ((input.HasProblem() && input.NeedsReopen(now, m_settings->GetStreamStalledThreshold())) ||
++        m_slots[active].recovering)
 +      return;
    }
  
@@ -896,10 +905,18 @@ index 8f82a71..07bc6b2 100644
    std::string GetWebURL(const char* fmt, ...) const;
  
 diff --git a/src/tvheadend/HTSPDemuxer.cpp b/src/tvheadend/HTSPDemuxer.cpp
-index fb8716c..e4af665 100644
+index fb8716c..c5fbaa2 100644
 --- a/src/tvheadend/HTSPDemuxer.cpp
 +++ b/src/tvheadend/HTSPDemuxer.cpp
-@@ -97,7 +97,7 @@ void HTSPDemuxer::Abort0()
+@@ -64,6 +64,7 @@ void HTSPDemuxer::RebuildState()
+     std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
+ 
+     m_subscription.SendUnsubscribe(lock);
++    m_inputStatus.Reset();
+     m_subscription.SendSubscribe(lock, 0, 0, true);
+     m_subscription.SendSpeed(lock, 0, true);
+ 
+@@ -97,7 +98,7 @@ void HTSPDemuxer::Abort0()
  }
  
  
@@ -908,19 +925,15 @@ index fb8716c..e4af665 100644
  {
    std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
    Logger::Log(LogLevel::LEVEL_DEBUG, "demux open");
-@@ -110,6 +110,11 @@ bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
+@@ -110,6 +111,7 @@ bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
    time_t lastPkt = m_lastPkt.load();
    m_lastUse.store(std::time(nullptr));
    m_lastPkt = 0;
-+  m_lastDataMs = 0;
-+  m_recoveryGraceMs = 0;
-+  m_inputUnavailable = false;
-+  m_inputFailure = false;
-+  m_transitionPending = false;
++  m_inputStatus.Reset();
    m_subscription.SendSubscribe(lock, channelId, weight);
  
    /* Reset status */
-@@ -149,15 +154,8 @@ DEMUX_PACKET* HTSPDemuxer::Read()
+@@ -149,15 +151,8 @@ DEMUX_PACKET* HTSPDemuxer::Read()
    }
    Logger::Log(LogLevel::LEVEL_TRACE, "demux read nothing");
  
@@ -938,16 +951,16 @@ index fb8716c..e4af665 100644
    return m_demuxPktHdl.AllocateDemuxPacket(0);
  }
  
-@@ -268,6 +266,8 @@ void HTSPDemuxer::Speed(int speed)
+@@ -268,6 +263,8 @@ void HTSPDemuxer::Speed(int speed)
    {
      speed = SPEED_NORMAL;
      m_lastPkt = 0;
 +    if (m_requestedSpeed == 0)
-+      m_recoveryGraceMs = NavigationTimeMs(); // Resume grants grace, not evidence of media.
++      m_inputStatus.Resume(); // Resume grants grace, not evidence of media.
    }
  
    if ((speed != m_requestedSpeed || speed == 0) && m_actualSpeed == m_subscription.GetSpeed())
-@@ -295,7 +295,7 @@ void HTSPDemuxer::FillBuffer(bool mode)
+@@ -295,7 +292,7 @@ void HTSPDemuxer::FillBuffer(bool mode)
    m_requestedSpeed = speed;
  }
  
@@ -956,70 +969,59 @@ index fb8716c..e4af665 100644
  {
    std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
  
-@@ -447,7 +447,25 @@ bool HTSPDemuxer::ProcessMessage(const std::string& method, htsmsg_t* m)
+@@ -447,7 +444,10 @@ bool HTSPDemuxer::ProcessMessage(const std::string& method, htsmsg_t* m)
    if (method == "muxpkt")
      ParseMuxPacket(m);
    else if (method == "subscriptionStatus")
 +  {
      m_subscription.ParseSubscriptionStatus(m);
-+    const char* error = htsmsg_get_str(m, "subscriptionError");
-+    if (IsInputFailureReason(error) && m_subscription.HasInputFailure())
-+    {
-+      m_inputUnavailable = true;
-+      m_lastDataMs = 0;
-+      if (!m_inputFailure.exchange(true))
-+        Logger::Log(LogLevel::LEVEL_INFO, "demux input failure channel %u subscription %u weight %u: %s",
-+                    GetChannelId(), GetSubscriptionId(), m_subscription.GetWeight(), error);
-+    }
-+    else if (error && std::strcmp(error, "Source reconfigured") == 0)
-+    {
-+      if (!m_transitionPending.exchange(true))
-+        m_recoveryGraceMs = NavigationTimeMs();
-+      m_inputUnavailable = true;
-+      m_lastDataMs = 0;
-+    }
++    ObserveInputStatus(m, false);
 +  }
    else if (method == "queueStatus")
      ParseQueueStatus(m);
    else if (method == "signalStatus")
-@@ -597,6 +615,10 @@ void HTSPDemuxer::ParseMuxPacket(htsmsg_t* m)
+@@ -597,6 +597,7 @@ void HTSPDemuxer::ParseMuxPacket(htsmsg_t* m)
        // first paket for this subscription
        m_startTime = std::time(nullptr);
      }
-+    m_lastDataMs = NavigationTimeMs();
-+    m_inputUnavailable = false;
-+    m_inputFailure = false;
-+    m_transitionPending = false;
++    m_inputStatus.Media();
      m_pktBuffer.Push(pkt);
  
      // Process RDS data, if present.
-@@ -870,8 +892,23 @@ void HTSPDemuxer::ParseSourceInfo(htsmsg_t* m)
+@@ -870,8 +871,30 @@ void HTSPDemuxer::ParseSourceInfo(htsmsg_t* m)
    }
  }
  
 -void HTSPDemuxer::ParseSubscriptionStop(htsmsg_t*)
-+void HTSPDemuxer::ParseSubscriptionStop(htsmsg_t* m)
- {
-+  // One window per transition: repeated stop/start without media cannot postpone
-+  // the no-data watchdog indefinitely. Publish grace before invalidating media.
-+  if (!m_transitionPending.exchange(true))
-+    m_recoveryGraceMs = NavigationTimeMs();
-+  m_inputUnavailable = true;
-+  m_lastDataMs = 0;
-+  // A normal stop/start can reconfigure an active stream. Invalidate its cached
-+  // media, but reserve prompt recovery/backoff for an explicit failure reason.
++void HTSPDemuxer::ObserveInputStatus(htsmsg_t* m, bool stopped)
++{
 +  const char* error = htsmsg_get_str(m, "subscriptionError");
-+  if (IsInputFailureReason(error))
-+  {
-+    if (!m_inputFailure.exchange(true))
-+      Logger::Log(LogLevel::LEVEL_INFO, "demux input stopped channel %u subscription %u weight %u: %s",
-+                  GetChannelId(), GetSubscriptionId(), m_subscription.GetWeight(), error);
-+  }
++  const char* status = htsmsg_get_str(m, "status");
++  const auto condition = ClassifyInputReason(error, status);
++  if (stopped && m_subscription.IsActive() &&
++      (condition == InputCondition::Access || condition == InputCondition::Configuration))
++    m_subscription.ParseSubscriptionStatus(m);
++  if (m_inputStatus.Observe(condition, error, stopped))
++    Logger::Log(LogLevel::LEVEL_INFO,
++                "demux input condition %s channel %u subscription %u weight %u: %s",
++                InputConditionName(condition), GetChannelId(), GetSubscriptionId(),
++                m_subscription.GetWeight(), error ? error : "");
++}
++
++void HTSPDemuxer::ParseSubscriptionStop(htsmsg_t* m)
++{
++  ObserveInputStatus(m, true);
++}
++
++bool HTSPDemuxer::NeedsReopen() const
+ {
++  return m_inputStatus.Get().NeedsReopen(
++      NavigationClock::now(), m_settings->GetStreamStalledThreshold());
  }
  
  void HTSPDemuxer::ParseSubscriptionSkip(htsmsg_t* m)
 diff --git a/src/tvheadend/HTSPDemuxer.h b/src/tvheadend/HTSPDemuxer.h
-index 5993852..004fbf9 100644
+index 5993852..9dfb956 100644
 --- a/src/tvheadend/HTSPDemuxer.h
 +++ b/src/tvheadend/HTSPDemuxer.h
 @@ -22,6 +22,7 @@ extern "C"
@@ -1046,39 +1048,39 @@ index 5993852..004fbf9 100644
 -  void Weight(tvheadend::eSubscriptionWeight weight);
 +  void Weight(uint32_t weight);
 +  uint32_t GetWeight() const { return m_subscription.GetWeight(); }
-+  bool HasInputFailure() const { return m_inputFailure.load(); }
-+  bool NeedsReopen() const { return m_inputUnavailable.load(); }
++  InputStatus GetInputStatus() const { return m_inputStatus.Get(); }
++  bool NeedsReopen() const;
  
    PVR_ERROR CurrentStreams(std::vector<kodi::addon::PVRStreamProperties>& streams);
    PVR_ERROR CurrentSignal(kodi::addon::PVRSignalStatus& sig);
-@@ -80,6 +84,18 @@ public:
+@@ -80,6 +84,14 @@ public:
    uint32_t GetSubscriptionId() const;
    uint32_t GetChannelId() const;
    time_t GetLastUse() const;
 +  NavigationClock::time_point GetLastDataTime() const
 +  {
-+    return NavigationClock::time_point(std::chrono::milliseconds(m_lastDataMs.load()));
++    return m_inputStatus.Get().lastData;
 +  }
 +  NavigationClock::time_point GetRecoveryTime() const
 +  {
-+    // Pair the invalidated media timestamp with the grace published before it.
-+    const auto lastData = m_lastDataMs.load();
-+    const auto grace = m_recoveryGraceMs.load();
-+    return NavigationClock::time_point(std::chrono::milliseconds(
-+        std::max(lastData, grace)));
++    return m_inputStatus.Get().RecoveryTime();
 +  }
    bool IsPaused() const;
  
    /**
-@@ -128,6 +144,11 @@ private:
+@@ -102,6 +114,7 @@ private:
+   void ParseSourceInfo(htsmsg_t* m);
+   void ParseSubscriptionStart(htsmsg_t* m);
+   void ParseSubscriptionStop(htsmsg_t* m);
++  void ObserveInputStatus(htsmsg_t* m, bool stopped);
+   void ParseSubscriptionSkip(htsmsg_t* m);
+   void ParseSubscriptionSpeed(htsmsg_t* m);
+   void ParseSubscriptionGrace(htsmsg_t* m);
+@@ -128,6 +141,7 @@ private:
    tvheadend::Subscription m_subscription;
    std::atomic<time_t> m_lastUse;
    std::atomic<time_t> m_lastPkt;
-+  std::atomic<int64_t> m_lastDataMs{0};
-+  std::atomic<int64_t> m_recoveryGraceMs{0};
-+  std::atomic<bool> m_inputUnavailable{false};
-+  std::atomic<bool> m_inputFailure{false};
-+  std::atomic<bool> m_transitionPending{false};
++  SubscriptionInputStatus m_inputStatus;
    std::atomic<time_t> m_startTime;
    uint32_t m_rdsIdx;
    std::unique_ptr<utilities::RDSExtractor> m_rdsExtractor;
@@ -1589,10 +1591,19 @@ index 0000000..3bc2795
 +};
 +} // namespace tvheadend
 diff --git a/src/tvheadend/Subscription.cpp b/src/tvheadend/Subscription.cpp
-index d2b2d67..3d0107a 100644
+index d2b2d67..c02e4de 100644
 --- a/src/tvheadend/Subscription.cpp
 +++ b/src/tvheadend/Subscription.cpp
-@@ -231,19 +231,16 @@ void Subscription::SendWeight(std::unique_lock<std::recursive_mutex>& lock, uint
+@@ -91,6 +91,8 @@ void Subscription::SetState(eSubsriptionState state)
+ {
+   std::lock_guard<std::recursive_mutex> lock(m_mutex);
+   m_state = state;
++  if (state == SUBSCRIPTION_STOPPED || state == SUBSCRIPTION_STARTING)
++    m_lastNotifiedReason.clear();
+ }
+ 
+ std::string Subscription::GetProfile() const
+@@ -231,19 +233,14 @@ void Subscription::SendWeight(std::unique_lock<std::recursive_mutex>& lock, uint
  
  void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
  {
@@ -1607,53 +1618,52 @@ index d2b2d67..3d0107a 100644
    const char* status = htsmsg_get_str(m, "status");
    const char* error = htsmsg_get_str(m, "subscriptionError");
  
-+  // Modern servers also send text-only service diagnostics while testing input.
-+  // These are advisory, not a failed allocation or a reason to restart a stream.
-+  if (!IsInputFailureReason(error) && ((status && status[0]) || (error && error[0])))
+-  /* This field is absent when everything is fine */
+-  if (error)
++  const auto condition = ClassifyInputReason(error, status);
++  if (condition == InputCondition::Advisory || condition == InputCondition::Transition)
 +    return;
 +
-   /* This field is absent when everything is fine */
--  if (error)
-+  if (IsInputFailureReason(error))
++  if (condition != InputCondition::Healthy)
    {
      if (!std::strcmp("badSignal", error))
        SetState(SUBSCRIPTION_NOSIGNAL);
-@@ -261,12 +258,21 @@ void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
+@@ -261,7 +258,19 @@ void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
        SetState(SUBSCRIPTION_UNKNOWN);
  
      /* Show an OSD message */
 -    ShowStateNotification();
 +    // Keep real status for every background rank, without foreground OSD warnings.
-+    if (GetWeight() == SUBSCRIPTION_WEIGHT_NORMAL || GetWeight() == SUBSCRIPTION_WEIGHT_SERVERCONF)
-+      ShowStateNotification();
++    if ((condition == InputCondition::Access || condition == InputCondition::Configuration) &&
++        (GetWeight() == SUBSCRIPTION_WEIGHT_NORMAL || GetWeight() == SUBSCRIPTION_WEIGHT_SERVERCONF))
++    {
++      bool notify;
++      {
++        std::lock_guard<std::recursive_mutex> lock(m_mutex);
++        notify = m_lastNotifiedReason != error;
++        m_lastNotifiedReason = error;
++      }
++      if (notify)
++        ShowStateNotification();
++    }
    }
    else
      SetState(SUBSCRIPTION_RUNNING);
- }
- 
-+bool Subscription::HasInputFailure() const
-+{
-+  const auto state = GetState();
-+  return state != SUBSCRIPTION_STOPPED && state != SUBSCRIPTION_STARTING &&
-+         state != SUBSCRIPTION_RUNNING && state != SUBSCRIPTION_PREPOSTTUNING;
-+}
-+
- void Subscription::ShowStateNotification()
- {
-   if (GetState() == SUBSCRIPTION_NOFREEADAPTER)
 diff --git a/src/tvheadend/Subscription.h b/src/tvheadend/Subscription.h
-index 6b989b7..69a86ca 100644
+index 6b989b7..513d87a 100644
 --- a/src/tvheadend/Subscription.h
 +++ b/src/tvheadend/Subscription.h
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,9 @@
  
  #include <mutex>
  #include <string>
 +#include <string_view>
++
++#include "SubscriptionStatus.h"
  
  extern "C"
  {
-@@ -27,6 +28,7 @@ class HTSPConnection;
+@@ -27,6 +30,7 @@ class HTSPConnection;
  enum eSubscriptionWeight
  {
    SUBSCRIPTION_WEIGHT_NORMAL = 100,
@@ -1661,28 +1671,187 @@ index 6b989b7..69a86ca 100644
    SUBSCRIPTION_WEIGHT_PRETUNING = 40,
    SUBSCRIPTION_WEIGHT_POSTTUNING = 30,
    SUBSCRIPTION_WEIGHT_SERVERCONF = 0,
-@@ -49,6 +51,16 @@ enum eSubsriptionState
-       10, /* used for pre and posttuning subscriptions (we do not care what the actual state is) */
- };
+@@ -134,6 +138,7 @@ private:
+   uint32_t m_weight;
+   int32_t m_speed;
+   eSubsriptionState m_state;
++  std::string m_lastNotifiedReason;
+   std::string m_profile;
+   HTSPConnection& m_conn;
  
-+// HTSP uses streaming_code2txt() as the error field for these normal transitions.
-+inline bool IsInputFailureReason(const char* error)
+diff --git a/src/tvheadend/SubscriptionStatus.h b/src/tvheadend/SubscriptionStatus.h
+new file mode 100644
+index 0000000..12f2106
+--- /dev/null
++++ b/src/tvheadend/SubscriptionStatus.h
+@@ -0,0 +1,170 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "NavigationHint.h"
++
++#include <mutex>
++#include <string>
++#include <string_view>
++
++namespace tvheadend
 +{
-+  if (!error || !error[0])
-+    return false;
-+  const std::string_view reason(error);
-+  return reason != "Source reconfigured" && reason != "OK" && reason != "Forced OK" &&
-+         reason != "User request";
++enum class InputCondition
++{
++  Healthy,
++  Advisory,
++  Transition,
++  Resource,
++  Signal,
++  Access,
++  Configuration,
++  Unknown,
++};
++
++inline const char* InputConditionName(InputCondition condition)
++{
++  switch (condition)
++  {
++    case InputCondition::Healthy: return "healthy";
++    case InputCondition::Advisory: return "advisory";
++    case InputCondition::Transition: return "transition";
++    case InputCondition::Resource: return "resource";
++    case InputCondition::Signal: return "signal";
++    case InputCondition::Access: return "access";
++    case InputCondition::Configuration: return "configuration";
++    default: return "unknown";
++  }
 +}
 +
- static const int PACKET_QUEUE_DEPTH = 10000000;
- 
- class Subscription
-@@ -105,6 +117,7 @@ public:
-    * @param m message containing the status field
-    */
-   void ParseSubscriptionStatus(htsmsg_t* m);
-+  bool HasInputFailure() const;
- 
-   /**
-    * Use the specified profile for all new subscriptions
++inline InputCondition ClassifyInputReason(const char* error, const char* status = nullptr)
++{
++  if (!error || !error[0])
++    return status && status[0] ? InputCondition::Advisory : InputCondition::Healthy;
++  const std::string_view reason(error);
++  if (reason == "OK" || reason == "Forced OK")
++    return InputCondition::Healthy;
++  if (reason == "Source reconfigured" || reason == "User request")
++    return InputCondition::Transition;
++  // "Aborted by user" is also used when IPTV reclaims an input for another mux.
++  if (reason == "noFreeAdapter" || reason == "userLimit" ||
++      reason == "subscriptionOverridden" || reason == "Aborted by user" ||
++      reason == "No free adapter" || reason == "Adapter in use by another subscription")
++    return InputCondition::Resource;
++  if (reason == "badSignal" || reason == "tuningFailed" || reason == "scrambled" ||
++      reason == "weakStream" || reason == "No input detected" ||
++      reason == "No A/V data received" || reason == "Source quality is bad" ||
++      reason == "Signal quality too poor" || reason == "Tuning failed" ||
++      reason == "No source available" || reason == "No descrambler" || reason == "No access")
++    return InputCondition::Signal;
++  if (reason == "userAccess" || reason == "User access error")
++    return InputCondition::Access;
++  if (reason == "invalidTarget" || reason == "muxNotEnabled" || reason == "noDiskSpace" ||
++      reason == "Invalid target" || reason == "Mux not enabled" ||
++      reason == "Source deleted" || reason == "No service enabled" ||
++      reason == "No service assigned to channel" || reason == "No assigned adapters" ||
++      reason == "Invalid service" || reason == "No channel enabled" ||
++      reason == "Not enough disk space")
++    return InputCondition::Configuration;
++  return InputCondition::Unknown;
++}
++
++struct InputStatus
++{
++  InputCondition condition{InputCondition::Healthy};
++  NavigationClock::time_point lastData{}, grace{};
++  bool unavailable{false};
++  bool pending{false};
++  std::string reason;
++
++  bool HasProblem() const
++  {
++    return condition == InputCondition::Resource || condition == InputCondition::Signal ||
++           Blocked() || condition == InputCondition::Unknown;
++  }
++  bool Blocked() const
++  {
++    return condition == InputCondition::Access || condition == InputCondition::Configuration;
++  }
++  bool NeedsReopen(NavigationClock::time_point now, int seconds) const
++  {
++    return unavailable || (HasProblem() &&
++        (lastData == NavigationClock::time_point{} ||
++         (seconds > 0 && now - lastData >= std::chrono::seconds(seconds))));
++  }
++  NavigationClock::time_point RecoveryTime() const { return std::max(lastData, grace); }
++  bool BackgroundRecoveryDue(NavigationClock::time_point now, int seconds) const
++  {
++    // Foreground watchdog disablement does not disable background admission control.
++    const int window = seconds > 0 ? seconds : 10;
++    return Blocked() || (HasProblem() && NeedsReopen(now, window) &&
++        now - RecoveryTime() >= std::chrono::seconds(window));
++  }
++};
++
++// One consistent snapshot covers media, cache readiness, the current condition
++// and its recovery window. Callbacks only update state; they never reopen inputs.
++class SubscriptionInputStatus
++{
++public:
++  InputStatus Get() const
++  {
++    std::lock_guard lock(m_mutex);
++    return m_status;
++  }
++  void Reset()
++  {
++    std::lock_guard lock(m_mutex);
++    m_status = {};
++  }
++  void Media(NavigationClock::time_point now = NavigationClock::now())
++  {
++    std::lock_guard lock(m_mutex);
++    m_status = {InputCondition::Healthy, now, {}, false, false, {}};
++  }
++  void Resume(NavigationClock::time_point now = NavigationClock::now())
++  {
++    std::lock_guard lock(m_mutex);
++    m_status.grace = now;
++  }
++  bool Observe(InputCondition condition, const char* reason, bool stopped,
++               NavigationClock::time_point now = NavigationClock::now())
++  {
++    std::lock_guard lock(m_mutex);
++    if (!stopped && (condition == InputCondition::Healthy || condition == InputCondition::Advisory))
++      return false; // An OK acknowledgement alone does not validate old media.
++    if (!m_status.pending)
++    {
++      m_status.grace = now;
++      m_status.pending = true;
++    }
++    const bool problem = condition != InputCondition::Healthy &&
++        condition != InputCondition::Advisory && condition != InputCondition::Transition;
++    const std::string detail = reason ? reason : "";
++    const bool changed = problem &&
++        (m_status.condition != condition || m_status.reason != detail);
++    if (problem)
++    {
++      m_status.condition = condition;
++      m_status.reason = detail;
++    }
++    else if (!m_status.HasProblem())
++    {
++      m_status.condition = InputCondition::Transition;
++      m_status.reason = detail;
++    }
++    if (stopped || condition == InputCondition::Transition ||
++        condition == InputCondition::Resource || m_status.Blocked())
++      m_status.unavailable = true;
++    // Soft/unknown status with recent media remains usable. Never erase the
++    // actual packet timestamp just because the server reported a condition.
++    return changed;
++  }
++
++private:
++  mutable std::mutex m_mutex;
++  InputStatus m_status;
++};
++} // namespace tvheadend
