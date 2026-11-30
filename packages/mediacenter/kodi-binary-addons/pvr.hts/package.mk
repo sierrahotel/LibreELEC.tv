@@ -5,7 +5,7 @@
 PKG_NAME="pvr.hts"
 PKG_VERSION="21.2.6-Omega"
 PKG_SHA256="c98e29433bf4a007662b20279748dccd95da7817ab73b7e78c0b45fbe31c22b1"
-PKG_REV="8"
+PKG_REV="9"
 PKG_ARCH="any"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/kodi-pvr/pvr.hts"
