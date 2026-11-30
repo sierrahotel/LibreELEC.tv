@@ -1457,10 +1457,10 @@ index 0000000..dea4f73
 +} // namespace tvheadend
 diff --git a/src/tvheadend/NavigationHint.h b/src/tvheadend/NavigationHint.h
 new file mode 100644
-index 0000000..c815026
+index 0000000..0e8ff1a
 --- /dev/null
 +++ b/src/tvheadend/NavigationHint.h
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,200 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -1586,8 +1586,9 @@ index 0000000..c815026
 +  }
 +};
 +
-+// Only existing warm channels and Kodi's two prediction candidates participate.
-+// Never tune extra channels merely to fill gaps in the retained neighbourhood.
++// Protect the previous channel, then Kodi's predictions in their supplied order.
++// Other warm channels fill spare slots by proximity; they must not displace the
++// second prediction after a double hop. Never tune extra retention candidates.
 +inline std::vector<uint32_t> RankedWarmChannels(const std::vector<NavigationSlot>& slots,
 +                                               const NavigationHint& hint,
 +                                               uint32_t playing,
@@ -1608,7 +1609,8 @@ index 0000000..c815026
 +    if (!slot.active)
 +      append(slot.channel);
 +  }
-+  if (!playing || playing == hint.Playing())
++  const bool usePredictions = !playing || playing == hint.Playing();
++  if (usePredictions)
 +  {
 +    for (auto channel : hint.predictions)
 +      append(channel);
@@ -1616,6 +1618,13 @@ index 0000000..c815026
 +  std::stable_sort(candidates.begin(), candidates.end(), [&](auto a, auto b) {
 +    if (a == previous || b == previous)
 +      return a == previous && b != previous;
++    if (usePredictions)
++    {
++      const auto predictionA = std::find(hint.predictions.begin(), hint.predictions.end(), a);
++      const auto predictionB = std::find(hint.predictions.begin(), hint.predictions.end(), b);
++      if (predictionA != predictionB)
++        return predictionA < predictionB;
++    }
 +    if (hint.Nearer(a, b) || hint.Nearer(b, a))
 +      return hint.Nearer(a, b);
 +    const auto lastUsed = [&](uint32_t channel) {
