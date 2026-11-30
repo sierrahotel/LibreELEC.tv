@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index cec7e6d..cfee3bc 100644
+index cec7e6d..d22aa50 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.5)
@@ -16,7 +16,7 @@ index cec7e6d..cfee3bc 100644
  
  set(CMAKE_CXX_STANDARD 17)
  
-@@ -52,8 +59,10 @@ set(HTS_SOURCES_TVHEADEND
+@@ -52,8 +59,11 @@ set(HTS_SOURCES_TVHEADEND
                  src/tvheadend/AddonSettings.h   
                  src/tvheadend/AutoRecordings.cpp
                  src/tvheadend/AutoRecordings.h
@@ -26,24 +26,68 @@ index cec7e6d..cfee3bc 100644
 +                src/tvheadend/NavigationClient.cpp
 +                src/tvheadend/NavigationHint.h
 +                src/tvheadend/NavigationOperation.h
++                src/tvheadend/SubscriptionWeight.h
                  src/tvheadend/HTSPConnection.h
                  src/tvheadend/HTSPConnection.cpp
                  src/tvheadend/HTSPDemuxer.h
+diff --git a/pvr.hts/resources/instance-settings.xml b/pvr.hts/resources/instance-settings.xml
+index 68159c5..38227a5 100644
+--- a/pvr.hts/resources/instance-settings.xml
++++ b/pvr.hts/resources/instance-settings.xml
+@@ -97,6 +97,16 @@
+           </constraints>
+           <control type="edit" format="string" />
+         </setting>
++        <setting id="subscription_weight" type="integer" label="30506" help="30507">
++          <level>0</level>
++          <default>100</default>
++          <constraints>
++            <minimum>1</minimum>
++            <step>1</step>
++            <maximum>1000</maximum>
++          </constraints>
++          <control type="edit" format="integer" />
++        </setting>
+         <setting id="streaming_http" type="boolean" label="30505" help="-1">
+           <level>0</level>
+           <default>false</default>
+diff --git a/pvr.hts/resources/language/resource.language.en_gb/strings.po b/pvr.hts/resources/language/resource.language.en_gb/strings.po
+index f511615..39146bf 100644
+--- a/pvr.hts/resources/language/resource.language.en_gb/strings.po
++++ b/pvr.hts/resources/language/resource.language.en_gb/strings.po
+@@ -469,7 +469,15 @@ msgctxt "#30505"
+ msgid "Use HTTP streaming for channels"
+ msgstr ""
+ 
+-#empty strings from id 30506 to 30509
++msgctxt "#30506"
++msgid "Baseline subscription priority"
++msgstr ""
++
++msgctxt "#30507"
++msgid "HTSP priority for the channel being watched (default 100). Match the stream profile's default priority manually: Unimportant 50, Low 75, Normal 100, High 125, Important 150. Previous and predictive channels use lower priorities; values below 100 are scaled, with a minimum of 1. Disable Force priority in Tvheadend for these priorities to apply. Restart the add-on after changing this setting. HTTP streaming uses Tvheadend's profile priority."
++msgstr ""
++
++#empty strings from id 30508 to 30509
+ 
+ msgctxt "#30510"
+ msgid "Recordings"
 diff --git a/src/Tvheadend.cpp b/src/Tvheadend.cpp
-index 2d10053..a92188b 100644
+index 2d10053..f583677 100644
 --- a/src/Tvheadend.cpp
 +++ b/src/Tvheadend.cpp
-@@ -7,6 +7,9 @@
+@@ -7,6 +7,10 @@
  
  #include "Tvheadend.h"
  
 +#include "tvheadend/NavigationClient.h"
 +#include "tvheadend/NavigationOperation.h"
++#include "tvheadend/SubscriptionWeight.h"
 +
  #include "tvheadend/HTSPConnection.h"
  #include "tvheadend/HTSPDemuxer.h"
  #include "tvheadend/HTSPMessage.h"
-@@ -33,6 +36,7 @@ CTvheadend::CTvheadend(const kodi::addon::IInstanceInfo& instance)
+@@ -33,6 +37,7 @@ CTvheadend::CTvheadend(const kodi::addon::IInstanceInfo& instance)
      m_settings(new InstanceSettings(*this)),
      m_conn(new HTSPConnection(m_settings, *this)),
      m_streamchange(false),
@@ -51,7 +95,7 @@ index 2d10053..a92188b 100644
      m_vfs(new HTSPVFS(m_settings, *m_conn)),
      m_queue(static_cast<size_t>(-1)),
      m_asyncState(m_settings->GetResponseTimeout()),
-@@ -42,10 +46,9 @@ CTvheadend::CTvheadend(const kodi::addon::IInstanceInfo& instance)
+@@ -42,10 +47,9 @@ CTvheadend::CTvheadend(const kodi::addon::IInstanceInfo& instance)
      m_playingLiveStream(false),
      m_playingRecording(nullptr)
  {
@@ -64,7 +108,7 @@ index 2d10053..a92188b 100644
    m_dmx_active = m_dmx[0];
  }
  
-@@ -64,10 +67,12 @@ void CTvheadend::Start()
+@@ -64,10 +68,12 @@ void CTvheadend::Start()
  {
    CreateThread();
    m_conn->Start();
@@ -77,7 +121,7 @@ index 2d10053..a92188b 100644
    for (auto* dmx : m_dmx)
      dmx->Close();
  
-@@ -1548,9 +1553,18 @@ bool CTvheadend::HasCapability(const std::string& capability) const
+@@ -1548,9 +1554,18 @@ bool CTvheadend::HasCapability(const std::string& capability) const
  
  PVR_ERROR CTvheadend::OnSystemSleep()
  {
@@ -99,7 +143,7 @@ index 2d10053..a92188b 100644
  
    // close backend connection
    m_conn->OnSleep();
-@@ -1560,6 +1574,8 @@ PVR_ERROR CTvheadend::OnSystemSleep()
+@@ -1560,6 +1575,8 @@ PVR_ERROR CTvheadend::OnSystemSleep()
  PVR_ERROR CTvheadend::OnSystemWake()
  {
    m_conn->OnWake();
@@ -108,7 +152,7 @@ index 2d10053..a92188b 100644
    return PVR_ERROR_NO_ERROR;
  }
  
-@@ -1631,7 +1647,7 @@ bool CTvheadend::IsRealTimeStream()
+@@ -1631,7 +1648,7 @@ bool CTvheadend::IsRealTimeStream()
    if (m_playingRecording)
      return m_vfs->IsRealTimeStream();
    else
@@ -117,7 +161,7 @@ index 2d10053..a92188b 100644
  }
  
  /* **************************************************************************
-@@ -1683,32 +1699,6 @@ void CTvheadend::ConnectionStateChange(const std::string& connectionString,
+@@ -1683,32 +1700,6 @@ void CTvheadend::ConnectionStateChange(const std::string& connectionString,
    kodi::addon::CInstancePVRClient::ConnectionStateChange(connectionString, newState, message);
  }
  
@@ -150,7 +194,7 @@ index 2d10053..a92188b 100644
  void CTvheadend::Process()
  {
    while (!m_threadStop)
-@@ -1721,9 +1711,6 @@ void CTvheadend::Process()
+@@ -1721,9 +1712,6 @@ void CTvheadend::Process()
      if (m_threadStop)
        continue;
  
@@ -160,7 +204,7 @@ index 2d10053..a92188b 100644
      if (!bSuccess || !msg.GetHTSPMessage())
        continue;
  
-@@ -1877,12 +1864,19 @@ void CTvheadend::PushEpgEventUpdate(const Event& epg, EPG_EVENT_STATE state)
+@@ -1877,12 +1865,19 @@ void CTvheadend::PushEpgEventUpdate(const Event& epg, EPG_EVENT_STATE state)
  
  void CTvheadend::SyncInitCompleted()
  {
@@ -185,7 +229,7 @@ index 2d10053..a92188b 100644
  
      m_vfs->RebuildState();
    }
-@@ -2208,11 +2202,6 @@ void CTvheadend::ParseChannelAddOrUpdate(htsmsg_t* msg, bool bAdd)
+@@ -2208,11 +2203,6 @@ void CTvheadend::ParseChannelAddOrUpdate(htsmsg_t* msg, bool bAdd)
      Logger::Log(LogLevel::LEVEL_DEBUG, "channel %s id:%u, name:%s", (bAdd ? "added" : "updated"),
                  channel.GetId(), channel.GetName().c_str());
  
@@ -197,7 +241,7 @@ index 2d10053..a92188b 100644
      if (m_asyncState.GetState() > ASYNC_CHN)
        TriggerChannelUpdate();
    }
-@@ -2231,7 +2220,6 @@ void CTvheadend::ParseChannelDelete(htsmsg_t* msg)
+@@ -2231,7 +2221,6 @@ void CTvheadend::ParseChannelDelete(htsmsg_t* msg)
  
    /* Erase */
    m_channels.erase(u32);
@@ -205,7 +249,7 @@ index 2d10053..a92188b 100644
    TriggerChannelUpdate();
  }
  
-@@ -2887,191 +2875,488 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
+@@ -2887,191 +2876,487 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
    return number++;
  }
  
@@ -291,7 +335,7 @@ index 2d10053..a92188b 100644
 +  const auto ranking = RankedWarmChannels(m_slots, hint, playing, false);
 +  const auto desiredWeight = [&](const auto& slot) -> uint32_t {
 +    if (slot.previous)
-+      return SUBSCRIPTION_WEIGHT_PREVIOUS;
++      return RelativeSubscriptionWeight(m_settings->GetSubscriptionWeight(), SUBSCRIPTION_WEIGHT_PREVIOUS);
 +    uint32_t weight = SUBSCRIPTION_WEIGHT_PRETUNING;
 +    for (const auto channel : ranking)
 +    {
@@ -301,10 +345,11 @@ index 2d10053..a92188b 100644
 +      if (previous != m_slots.end())
 +        continue;
 +      if (slot.channel == channel)
-+        return weight;
++        return RelativeSubscriptionWeight(m_settings->GetSubscriptionWeight(), weight);
 +      --weight;
 +    }
-+    return SUBSCRIPTION_WEIGHT_POSTTUNING; // Pending replacement or a stale cursor.
++    // Pending replacement or a stale cursor.
++    return RelativeSubscriptionWeight(m_settings->GetSubscriptionWeight(), SUBSCRIPTION_WEIGHT_POSTTUNING);
 +  };
 +  const auto backoff = [&](uint32_t channel, bool blocked = false) {
 +    auto& delay = m_predictionBackoff[channel];
@@ -414,8 +459,7 @@ index 2d10053..a92188b 100644
 +    bool opened;
 +    {
 +      NavigationOperation operation(poolLock, slot, m_poolChanged);
-+      opened = demux->Open(channel, m_dmx.size() == 1 ? SUBSCRIPTION_WEIGHT_SERVERCONF
-+                                                   : SUBSCRIPTION_WEIGHT_NORMAL);
++      opened = demux->Open(channel, m_settings->GetSubscriptionWeight());
 +    }
 +    // The user may have switched channels while this backend operation was waiting.
 +    if (slot.active)
@@ -545,7 +589,7 @@ index 2d10053..a92188b 100644
 +    bool opened;
 +    {
 +      NavigationOperation operation(poolLock, m_slots[index], m_poolChanged);
-+      opened = m_dmx[index]->Open(channel, predictionWeight);
++      opened = m_dmx[index]->Open(channel, predictionWeight, false);
 +    }
 +    if (opened)
 +    {
@@ -640,8 +684,7 @@ index 2d10053..a92188b 100644
 -  for (auto* dmx : m_dmx)
 +  ReleaseLiveStream();
 +  m_streamchange = false;
-+  const auto weight = m_dmx.size() == 1 ? SUBSCRIPTION_WEIGHT_SERVERCONF
-+                                        : SUBSCRIPTION_WEIGHT_NORMAL;
++  const auto weight = m_settings->GetSubscriptionWeight();
 +  std::size_t index;
 +  m_poolChanged.wait(lock, [&] {
 +    if (m_suspended)
@@ -679,7 +722,7 @@ index 2d10053..a92188b 100644
 -      dmx->Trim();
 +    if (m_dmx[index]->IsPaused())
 +      m_dmx[index]->Speed(1000);
-+    m_dmx[index]->Weight(weight);
++    m_dmx[index]->Weight(weight, true);
 +    m_streamchange = true;
 +  }
 +  else
@@ -905,7 +948,7 @@ index 8f82a71..07bc6b2 100644
    std::string GetWebURL(const char* fmt, ...) const;
  
 diff --git a/src/tvheadend/HTSPDemuxer.cpp b/src/tvheadend/HTSPDemuxer.cpp
-index fb8716c..c5fbaa2 100644
+index fb8716c..23f5c18 100644
 --- a/src/tvheadend/HTSPDemuxer.cpp
 +++ b/src/tvheadend/HTSPDemuxer.cpp
 @@ -64,6 +64,7 @@ void HTSPDemuxer::RebuildState()
@@ -916,24 +959,33 @@ index fb8716c..c5fbaa2 100644
      m_subscription.SendSubscribe(lock, 0, 0, true);
      m_subscription.SendSpeed(lock, 0, true);
  
-@@ -97,7 +98,7 @@ void HTSPDemuxer::Abort0()
+@@ -77,6 +78,7 @@ void HTSPDemuxer::RebuildState()
+ 
+ void HTSPDemuxer::Close0(std::unique_lock<std::recursive_mutex>& lock)
+ {
++  m_foreground = false;
+   /* Send unsubscribe */
+   if (m_subscription.IsActive())
+     m_subscription.SendUnsubscribe(lock);
+@@ -97,7 +99,7 @@ void HTSPDemuxer::Abort0()
  }
  
  
 -bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
-+bool HTSPDemuxer::Open(uint32_t channelId, uint32_t weight)
++bool HTSPDemuxer::Open(uint32_t channelId, uint32_t weight, bool foreground)
  {
    std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
    Logger::Log(LogLevel::LEVEL_DEBUG, "demux open");
-@@ -110,6 +111,7 @@ bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
+@@ -110,6 +112,8 @@ bool HTSPDemuxer::Open(uint32_t channelId, enum eSubscriptionWeight weight)
    time_t lastPkt = m_lastPkt.load();
    m_lastUse.store(std::time(nullptr));
    m_lastPkt = 0;
 +  m_inputStatus.Reset();
++  m_foreground = foreground;
    m_subscription.SendSubscribe(lock, channelId, weight);
  
    /* Reset status */
-@@ -149,15 +151,8 @@ DEMUX_PACKET* HTSPDemuxer::Read()
+@@ -149,15 +153,8 @@ DEMUX_PACKET* HTSPDemuxer::Read()
    }
    Logger::Log(LogLevel::LEVEL_TRACE, "demux read nothing");
  
@@ -951,7 +1003,7 @@ index fb8716c..c5fbaa2 100644
    return m_demuxPktHdl.AllocateDemuxPacket(0);
  }
  
-@@ -268,6 +263,8 @@ void HTSPDemuxer::Speed(int speed)
+@@ -268,6 +265,8 @@ void HTSPDemuxer::Speed(int speed)
    {
      speed = SPEED_NORMAL;
      m_lastPkt = 0;
@@ -960,27 +1012,32 @@ index fb8716c..c5fbaa2 100644
    }
  
    if ((speed != m_requestedSpeed || speed == 0) && m_actualSpeed == m_subscription.GetSpeed())
-@@ -295,7 +292,7 @@ void HTSPDemuxer::FillBuffer(bool mode)
+@@ -295,9 +294,11 @@ void HTSPDemuxer::FillBuffer(bool mode)
    m_requestedSpeed = speed;
  }
  
 -void HTSPDemuxer::Weight(enum eSubscriptionWeight weight)
-+void HTSPDemuxer::Weight(uint32_t weight)
++void HTSPDemuxer::Weight(uint32_t weight, bool foreground)
  {
    std::unique_lock<std::recursive_mutex> lock(m_conn.Mutex());
++  // Roles can change even when low baselines produce equal integer weights.
++  m_foreground = foreground;
  
-@@ -447,7 +444,10 @@ bool HTSPDemuxer::ProcessMessage(const std::string& method, htsmsg_t* m)
+   if (!m_subscription.IsActive() || m_subscription.GetWeight() == static_cast<uint32_t>(weight))
+     return;
+@@ -447,7 +448,10 @@ bool HTSPDemuxer::ProcessMessage(const std::string& method, htsmsg_t* m)
    if (method == "muxpkt")
      ParseMuxPacket(m);
    else if (method == "subscriptionStatus")
+-    m_subscription.ParseSubscriptionStatus(m);
 +  {
-     m_subscription.ParseSubscriptionStatus(m);
++    m_subscription.ParseSubscriptionStatus(m, m_foreground.load());
 +    ObserveInputStatus(m, false);
 +  }
    else if (method == "queueStatus")
      ParseQueueStatus(m);
    else if (method == "signalStatus")
-@@ -597,6 +597,7 @@ void HTSPDemuxer::ParseMuxPacket(htsmsg_t* m)
+@@ -597,6 +601,7 @@ void HTSPDemuxer::ParseMuxPacket(htsmsg_t* m)
        // first paket for this subscription
        m_startTime = std::time(nullptr);
      }
@@ -988,7 +1045,7 @@ index fb8716c..c5fbaa2 100644
      m_pktBuffer.Push(pkt);
  
      // Process RDS data, if present.
-@@ -870,8 +871,30 @@ void HTSPDemuxer::ParseSourceInfo(htsmsg_t* m)
+@@ -870,8 +875,30 @@ void HTSPDemuxer::ParseSourceInfo(htsmsg_t* m)
    }
  }
  
@@ -1000,7 +1057,7 @@ index fb8716c..c5fbaa2 100644
 +  const auto condition = ClassifyInputReason(error, status);
 +  if (stopped && m_subscription.IsActive() &&
 +      (condition == InputCondition::Access || condition == InputCondition::Configuration))
-+    m_subscription.ParseSubscriptionStatus(m);
++    m_subscription.ParseSubscriptionStatus(m, m_foreground.load());
 +  if (m_inputStatus.Observe(condition, error, stopped))
 +    Logger::Log(LogLevel::LEVEL_INFO,
 +                "demux input condition %s channel %u subscription %u weight %u: %s",
@@ -1021,7 +1078,7 @@ index fb8716c..c5fbaa2 100644
  
  void HTSPDemuxer::ParseSubscriptionSkip(htsmsg_t* m)
 diff --git a/src/tvheadend/HTSPDemuxer.h b/src/tvheadend/HTSPDemuxer.h
-index 5993852..9dfb956 100644
+index 5993852..3aba1b7 100644
 --- a/src/tvheadend/HTSPDemuxer.h
 +++ b/src/tvheadend/HTSPDemuxer.h
 @@ -22,6 +22,7 @@ extern "C"
@@ -1032,28 +1089,29 @@ index 5993852..9dfb956 100644
  #include "status/DescrambleInfo.h"
  #include "status/Quality.h"
  #include "status/SourceInfo.h"
-@@ -58,7 +59,7 @@ public:
+@@ -58,7 +59,8 @@ public:
    void RebuildState();
  
    bool Open(uint32_t channelId,
 -            tvheadend::eSubscriptionWeight weight = tvheadend::SUBSCRIPTION_WEIGHT_NORMAL);
-+            uint32_t weight = tvheadend::SUBSCRIPTION_WEIGHT_NORMAL);
++            uint32_t weight = tvheadend::SUBSCRIPTION_WEIGHT_NORMAL,
++            bool foreground = true);
    void Close();
    DEMUX_PACKET* Read();
    void Trim();
-@@ -67,7 +68,10 @@ public:
+@@ -67,7 +69,10 @@ public:
    bool Seek(double time, bool backwards, double& startpts);
    void Speed(int speed);
    void FillBuffer(bool mode);
 -  void Weight(tvheadend::eSubscriptionWeight weight);
-+  void Weight(uint32_t weight);
++  void Weight(uint32_t weight, bool foreground = false);
 +  uint32_t GetWeight() const { return m_subscription.GetWeight(); }
 +  InputStatus GetInputStatus() const { return m_inputStatus.Get(); }
 +  bool NeedsReopen() const;
  
    PVR_ERROR CurrentStreams(std::vector<kodi::addon::PVRStreamProperties>& streams);
    PVR_ERROR CurrentSignal(kodi::addon::PVRSignalStatus& sig);
-@@ -80,6 +84,14 @@ public:
+@@ -80,6 +85,14 @@ public:
    uint32_t GetSubscriptionId() const;
    uint32_t GetChannelId() const;
    time_t GetLastUse() const;
@@ -1068,7 +1126,7 @@ index 5993852..9dfb956 100644
    bool IsPaused() const;
  
    /**
-@@ -102,6 +114,7 @@ private:
+@@ -102,6 +115,7 @@ private:
    void ParseSourceInfo(htsmsg_t* m);
    void ParseSubscriptionStart(htsmsg_t* m);
    void ParseSubscriptionStop(htsmsg_t* m);
@@ -1076,8 +1134,11 @@ index 5993852..9dfb956 100644
    void ParseSubscriptionSkip(htsmsg_t* m);
    void ParseSubscriptionSpeed(htsmsg_t* m);
    void ParseSubscriptionGrace(htsmsg_t* m);
-@@ -128,6 +141,7 @@ private:
+@@ -126,8 +140,10 @@ private:
+   tvheadend::status::TimeshiftStatus m_timeshiftStatus;
+   tvheadend::status::DescrambleInfo m_descrambleInfo;
    tvheadend::Subscription m_subscription;
++  std::atomic<bool> m_foreground{false};
    std::atomic<time_t> m_lastUse;
    std::atomic<time_t> m_lastPkt;
 +  SubscriptionInputStatus m_inputStatus;
@@ -1085,7 +1146,7 @@ index 5993852..9dfb956 100644
    uint32_t m_rdsIdx;
    std::unique_ptr<utilities::RDSExtractor> m_rdsExtractor;
 diff --git a/src/tvheadend/InstanceSettings.cpp b/src/tvheadend/InstanceSettings.cpp
-index aadaea9..ae136ac 100644
+index aadaea9..f0ae304 100644
 --- a/src/tvheadend/InstanceSettings.cpp
 +++ b/src/tvheadend/InstanceSettings.cpp
 @@ -7,6 +7,8 @@
@@ -1106,7 +1167,15 @@ index aadaea9..ae136ac 100644
  
  } // namespace
  
-@@ -98,7 +100,9 @@ void InstanceSettings::ReadSettings()
+@@ -66,6 +68,7 @@ InstanceSettings::InstanceSettings(kodi::addon::IAddonInstance& instance)
+     m_iAutorecMaxDiff(DEFAULT_AUTOREC_MAXDIFF),
+     m_bAutorecUseRegEx(DEFAULT_AUTOREC_USE_REGEX),
+     m_strStreamingProfile(DEFAULT_STREAMING_PROFILE),
++    m_iSubscriptionWeight(DEFAULT_SUBSCRIPTION_WEIGHT),
+     m_bUseHTTPStreaming(DEFAULT_STREAMING_HTTP),
+     m_iDvrPriority(DEFAULT_DVR_PRIO),
+     m_iDvrLifetime(DEFAULT_DVR_LIFETIME),
+@@ -98,7 +101,9 @@ void InstanceSettings::ReadSettings()
  
    /* Predictive Tuning */
    m_bPretunerEnabled = ReadBoolSetting("pretuner_enabled", DEFAULT_PRETUNER_ENABLED);
@@ -1117,20 +1186,56 @@ index aadaea9..ae136ac 100644
    SetPreTunerCloseDelay(
        m_bPretunerEnabled ? ReadIntSetting("pretuner_closedelay", DEFAULT_PRETUNER_CLOSEDELAY) : 0);
  
+@@ -109,6 +114,7 @@ void InstanceSettings::ReadSettings()
+ 
+   /* Streaming */
+   SetStreamingProfile(ReadStringSetting("streaming_profile", DEFAULT_STREAMING_PROFILE));
++  SetSubscriptionWeight(ReadIntSetting("subscription_weight", DEFAULT_SUBSCRIPTION_WEIGHT));
+   SetStreamingHTTP(ReadBoolSetting("streaming_http", DEFAULT_STREAMING_HTTP));
+   SetStreamStalledThreshold(ReadIntSetting("stream_stalled_threshold",
+                                            DEFAULT_STREAM_STALLED_THRESHOLD));
+@@ -191,6 +197,9 @@ ADDON_STATUS InstanceSettings::SetSetting(const std::string& key,
+   /* Streaming */
+   else if (key == "streaming_profile")
+     return SetStringSetting(GetStreamingProfile(), value);
++  else if (key == "subscription_weight")
++    return GetSubscriptionWeight() == ClampSubscriptionWeight(value.GetInt())
++        ? ADDON_STATUS_OK : ADDON_STATUS_NEED_RESTART;
+   else if (key == "streaming_http")
+     return SetBoolSetting(GetStreamingHTTP(), value);
+   else if (key == "stream_stalled_threshold")
 diff --git a/src/tvheadend/InstanceSettings.h b/src/tvheadend/InstanceSettings.h
-index 418931e..dfa6019 100644
+index 418931e..41ad409 100644
 --- a/src/tvheadend/InstanceSettings.h
 +++ b/src/tvheadend/InstanceSettings.h
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,10 @@
  
  #pragma once
  
 +#include <atomic>
 +
++#include "SubscriptionWeight.h"
++
  #include "kodi/AddonBase.h"
  
  #include <string>
-@@ -119,7 +121,7 @@ private:
+@@ -46,6 +50,7 @@ public:
+   int GetAutorecMaxDiff() const { return m_iAutorecMaxDiff; }
+   bool GetAutorecUseRegEx() const { return m_bAutorecUseRegEx; }
+   std::string GetStreamingProfile() const { return m_strStreamingProfile; }
++  int GetSubscriptionWeight() const { return m_iSubscriptionWeight; }
+   bool GetStreamingHTTP() const { return m_bUseHTTPStreaming; }
+   int GetDvrPriority() const { return m_iDvrPriority; }
+   int GetDvrDupdetect() const { return m_iDvrDupdetect; }
+@@ -83,6 +88,7 @@ private:
+   void SetAutorecMaxDiff(int value) { m_iAutorecMaxDiff = value; }
+   void SetAutorecUseRegEx(bool value) { m_bAutorecUseRegEx = value; }
+   void SetStreamingProfile(const std::string& value) { m_strStreamingProfile = value; }
++  void SetSubscriptionWeight(int value) { m_iSubscriptionWeight = ClampSubscriptionWeight(value); }
+   void SetStreamingHTTP(bool value) { m_bUseHTTPStreaming = value; }
+   void SetDvrPriority(int value) { m_iDvrPriority = value; }
+   void SetDvrLifetime(int value) { m_iDvrLifetime = value; }
+@@ -119,11 +125,12 @@ private:
    bool m_bAsyncEpg;
    bool m_bPretunerEnabled;
    int m_iTotalTuners;
@@ -1139,6 +1244,11 @@ index 418931e..dfa6019 100644
    bool m_iAutorecApproxTime;
    int m_iAutorecMaxDiff;
    bool m_bAutorecUseRegEx;
+   std::string m_strStreamingProfile;
++  int m_iSubscriptionWeight;
+   bool m_bUseHTTPStreaming;
+   int m_iDvrPriority;
+   int m_iDvrLifetime;
 diff --git a/src/tvheadend/NavigationClient.cpp b/src/tvheadend/NavigationClient.cpp
 new file mode 100644
 index 0000000..87f0d37
@@ -1591,7 +1701,7 @@ index 0000000..3bc2795
 +};
 +} // namespace tvheadend
 diff --git a/src/tvheadend/Subscription.cpp b/src/tvheadend/Subscription.cpp
-index d2b2d67..c02e4de 100644
+index d2b2d67..cf04dfb 100644
 --- a/src/tvheadend/Subscription.cpp
 +++ b/src/tvheadend/Subscription.cpp
 @@ -91,6 +91,8 @@ void Subscription::SetState(eSubsriptionState state)
@@ -1603,9 +1713,12 @@ index d2b2d67..c02e4de 100644
  }
  
  std::string Subscription::GetProfile() const
-@@ -231,19 +233,14 @@ void Subscription::SendWeight(std::unique_lock<std::recursive_mutex>& lock, uint
+@@ -229,21 +231,16 @@ void Subscription::SendWeight(std::unique_lock<std::recursive_mutex>& lock, uint
+     htsmsg_destroy(m);
+ }
  
- void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
+-void Subscription::ParseSubscriptionStatus(htsmsg_t* m)
++void Subscription::ParseSubscriptionStatus(htsmsg_t* m, bool foreground)
  {
 -  /* Not for preTuning and postTuning subscriptions */
 -  if (GetWeight() == static_cast<uint32_t>(SUBSCRIPTION_WEIGHT_PRETUNING) ||
@@ -1634,8 +1747,8 @@ index d2b2d67..c02e4de 100644
      /* Show an OSD message */
 -    ShowStateNotification();
 +    // Keep real status for every background rank, without foreground OSD warnings.
-+    if ((condition == InputCondition::Access || condition == InputCondition::Configuration) &&
-+        (GetWeight() == SUBSCRIPTION_WEIGHT_NORMAL || GetWeight() == SUBSCRIPTION_WEIGHT_SERVERCONF))
++    if (foreground &&
++        (condition == InputCondition::Access || condition == InputCondition::Configuration))
 +    {
 +      bool notify;
 +      {
@@ -1650,7 +1763,7 @@ index d2b2d67..c02e4de 100644
    else
      SetState(SUBSCRIPTION_RUNNING);
 diff --git a/src/tvheadend/Subscription.h b/src/tvheadend/Subscription.h
-index 6b989b7..513d87a 100644
+index 6b989b7..2b6a339 100644
 --- a/src/tvheadend/Subscription.h
 +++ b/src/tvheadend/Subscription.h
 @@ -9,6 +9,9 @@
@@ -1671,7 +1784,18 @@ index 6b989b7..513d87a 100644
    SUBSCRIPTION_WEIGHT_PRETUNING = 40,
    SUBSCRIPTION_WEIGHT_POSTTUNING = 30,
    SUBSCRIPTION_WEIGHT_SERVERCONF = 0,
-@@ -134,6 +138,7 @@ private:
+@@ -103,8 +107,9 @@ public:
+   /**
+    * Parse the subscription status out of the incoming htsp data
+    * @param m message containing the status field
++   * @param foreground whether this subscription is currently selected for playback
+    */
+-  void ParseSubscriptionStatus(htsmsg_t* m);
++  void ParseSubscriptionStatus(htsmsg_t* m, bool foreground);
+ 
+   /**
+    * Use the specified profile for all new subscriptions
+@@ -134,6 +139,7 @@ private:
    uint32_t m_weight;
    int32_t m_speed;
    eSubsriptionState m_state;
@@ -1854,4 +1978,41 @@ index 0000000..12f2106
 +  mutable std::mutex m_mutex;
 +  InputStatus m_status;
 +};
++} // namespace tvheadend
+diff --git a/src/tvheadend/SubscriptionWeight.h b/src/tvheadend/SubscriptionWeight.h
+new file mode 100644
+index 0000000..c556bc3
+--- /dev/null
++++ b/src/tvheadend/SubscriptionWeight.h
+@@ -0,0 +1,31 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace tvheadend
++{
++constexpr int DEFAULT_SUBSCRIPTION_WEIGHT = 100;
++constexpr int MAX_SUBSCRIPTION_WEIGHT = 1000;
++
++inline int ClampSubscriptionWeight(int baseline)
++{
++  return std::clamp(baseline, 1, MAX_SUBSCRIPTION_WEIGHT);
++}
++
++// References use the existing 100/50/40/39... policy. Preserve its offsets at
++// normal/higher baselines and scale below normal rather than underflowing.
++inline uint32_t RelativeSubscriptionWeight(int baseline, uint32_t reference)
++{
++  baseline = ClampSubscriptionWeight(baseline);
++  const int weight = baseline < DEFAULT_SUBSCRIPTION_WEIGHT
++      ? baseline * static_cast<int>(reference) / DEFAULT_SUBSCRIPTION_WEIGHT
++      : baseline - DEFAULT_SUBSCRIPTION_WEIGHT + static_cast<int>(reference);
++  // HTSP weight zero restores the server profile's default; it is not lowest.
++  return static_cast<uint32_t>(std::max(1, weight));
++}
 +} // namespace tvheadend
