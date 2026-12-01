@@ -18,7 +18,7 @@ index 5a42065..5f6123a 100644
 +{
 +// PVR recording times describe the estimated end, which can lead the last
 +// complete cluster. Leave extra room for the next player loop at high speeds.
-+constexpr double RECORDING_EDGE_MARGIN_MS = 10000.0;
++constexpr double RECORDING_EDGE_MARGIN_MS = 04000.0;
 +constexpr double RECORDING_EDGE_LOOKAHEAD_MS = 500.0;
 +
 +double RecordingEdgeGuardMs(int speed)
