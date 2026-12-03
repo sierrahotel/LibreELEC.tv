@@ -153,10 +153,10 @@ index 056ab47..39156ad 100644
                 clsId, url.c_str(), totalBytesRead, downloadSpeed);
 diff --git a/src/common/BrokerBandwidth.cpp b/src/common/BrokerBandwidth.cpp
 new file mode 100644
-index 0000000..b412dc8
+index 0000000..61c7284
 --- /dev/null
 +++ b/src/common/BrokerBandwidth.cpp
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,238 @@
 +/*
 + *  SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -330,15 +330,14 @@ index 0000000..b412dc8
 +
 +  const bool http = m_endpoint.rfind("http://", 0) == 0;
 +  const bool https = m_endpoint.rfind("https://", 0) == 0;
-+  const bool validPin = m_token.size() == 9 &&
-+      std::all_of(m_token.begin(), m_token.end(), [](char c) { return c >= '0' && c <= '9'; });
-+  const bool validLongToken = m_token.size() >= 24 && m_token.size() <= 128 &&
++  const bool validLength = m_token.size() == 9 || (m_token.size() >= 24 && m_token.size() <= 128);
++  const bool validToken = validLength &&
 +      std::all_of(m_token.begin(), m_token.end(), [](char c) {
 +        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 +               (c >= '0' && c <= '9') || c == '-' || c == '_';
 +      });
 +  const auto authorityStart = m_endpoint.find("://");
-+  if ((!http && !https) || !(validPin || validLongToken) ||
++  if ((!http && !https) || !validToken ||
 +      m_endpoint.find_first_of("@?#\r\n") != std::string::npos ||
 +      m_endpoint.find('/', authorityStart + 3) != std::string::npos)
 +    return;
