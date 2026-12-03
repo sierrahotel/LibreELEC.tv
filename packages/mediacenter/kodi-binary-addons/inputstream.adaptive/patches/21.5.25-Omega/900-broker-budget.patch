@@ -1,12 +1,12 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8be1dda..c5de3b3 100644
+index 8be1dda..b7bd1bd 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -13,6 +13,8 @@ set(CMAKE_FIND_FRAMEWORK LAST)
  set(DECRYPTERPATH "special://home/cdm")
  
  find_package(Kodi REQUIRED)
-+find_package(CURL REQUIRED)
++find_package(CURL 7.66 REQUIRED)
 +find_package(Threads REQUIRED)
  find_package(pugixml REQUIRED)
  find_package(Bento4 REQUIRED)
@@ -22,10 +22,10 @@ index 8be1dda..c5de3b3 100644
                      ${RAPIDJSON_LIBRARIES}
                      mpegts
 diff --git a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
-index 1577ec4..acb1027 100644
+index 1577ec4..fe12e32 100644
 --- a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
 +++ b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
-@@ -336,3 +336,11 @@ msgstr ""
+@@ -336,3 +336,15 @@ msgstr ""
  msgctxt "#30241"
  msgid "Saves the license data for example: initial data, challenge data and response data, in the \"cdm\" folder of the Kodi data folder."
  msgstr ""
@@ -37,11 +37,15 @@ index 1577ec4..acb1027 100644
 +msgctxt "#30991"
 +msgid "Bandwidth broker token"
 +msgstr ""
++
++msgctxt "#30992"
++msgid "Bandwidth broker manifest URL prefix"
++msgstr ""
 diff --git a/inputstream.adaptive/resources/settings.xml.in b/inputstream.adaptive/resources/settings.xml.in
-index cc406e9..af836e3 100644
+index cc406e9..b5ea87b 100644
 --- a/inputstream.adaptive/resources/settings.xml.in
 +++ b/inputstream.adaptive/resources/settings.xml.in
-@@ -17,6 +17,24 @@
+@@ -17,6 +17,33 @@
            </constraints>
            <control type="spinner" format="string" />
          </setting>
@@ -63,15 +67,96 @@ index cc406e9..af836e3 100644
 +          </dependencies>
 +          <control type="edit" format="string"><hidden>true</hidden></control>
 +        </setting>
++        <setting parent="adaptivestream.broker.endpoint" id="adaptivestream.broker.manifest_prefix" type="string" label="30992">
++          <level>0</level>
++          <default></default>
++          <constraints><allowempty>true</allowempty></constraints>
++          <dependencies>
++            <dependency type="visible" setting="adaptivestream.type">default</dependency>
++          </dependencies>
++          <control type="edit" format="string" />
++        </setting>
          <setting parent="adaptivestream.type" id="adaptivestream.res.max" type="string" label="30110">
            <level>0</level>
            <default>auto</default>
+diff --git a/src/CompSettings.cpp b/src/CompSettings.cpp
+index 3f7b2bd..86667d6 100644
+--- a/src/CompSettings.cpp
++++ b/src/CompSettings.cpp
+@@ -40,6 +40,21 @@ std::string ADP::SETTINGS::CCompSettings::GetChooserType() const
+   return kodi::addon::GetSettingString("adaptivestream.type");
+ }
+ 
++std::string CCompSettings::GetBrokerEndpoint() const
++{
++  return kodi::addon::GetSettingString("adaptivestream.broker.endpoint");
++}
++
++std::string CCompSettings::GetBrokerToken() const
++{
++  return kodi::addon::GetSettingString("adaptivestream.broker.token");
++}
++
++std::string CCompSettings::GetBrokerManifestPrefix() const
++{
++  return kodi::addon::GetSettingString("adaptivestream.broker.manifest_prefix");
++}
++
+ std::pair<int, int> ADP::SETTINGS::CCompSettings::GetResMax() const
+ {
+   std::pair<int, int> val;
+diff --git a/src/CompSettings.h b/src/CompSettings.h
+index b065196..75a29b8 100644
+--- a/src/CompSettings.h
++++ b/src/CompSettings.h
+@@ -49,6 +49,9 @@ public:
+   StreamSelMode GetStreamSelMode() const;
+ 
+   std::string GetChooserType() const;
++  std::string GetBrokerEndpoint() const;
++  std::string GetBrokerToken() const;
++  std::string GetBrokerManifestPrefix() const;
+ 
+   std::pair<int, int> GetResMax() const;
+   std::pair<int, int> GetResSecureMax() const;
+diff --git a/src/Session.cpp b/src/Session.cpp
+index f2b0f1e..fa2db02 100644
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -229,6 +229,7 @@ bool CSession::Initialize()
+     return false;
+   }
+ 
++  m_reprChooser->ConfigureBroker(m_manifestUrl);
+   m_adaptiveTree->PostOpen();
+   m_reprChooser->PostInit();
+ 
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 056ab47..39156ad 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -209,8 +209,13 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+       // Small files are usually subtitles and their download speed are inaccurate
+       // by causing side effects in the average bandwidth so we ignore them.
+       static const size_t minSize{512 * 1024}; // 512 Kbyte
+-      if (totalBytesRead > minSize)
+-        m_tree->GetRepChooser()->SetDownloadSpeed(downloadSpeed);
++      auto* chooser = m_tree->GetRepChooser();
++      // Small video segments still measure recovery after a managed downshift.
++      const bool managedVideoSegment = chooser->HasBrokerLimit() &&
++          current_adp_->GetStreamType() == StreamType::VIDEO &&
++          downloadInfo.m_segmentBuffer && !downloadInfo.m_segmentBuffer->segment.IsInitialization();
++      if (totalBytesRead > minSize || (managedVideoSegment && downloadSpeed > 0))
++        chooser->SetDownloadSpeed(downloadSpeed);
+ 
+       LOG::Log(LOGDEBUG, "[AS-%u] Download finished: %s (downloaded %zu byte, speed %0.2lf byte/s)",
+                clsId, url.c_str(), totalBytesRead, downloadSpeed);
 diff --git a/src/common/BrokerBandwidth.cpp b/src/common/BrokerBandwidth.cpp
 new file mode 100644
-index 0000000..d8b7c2e
+index 0000000..b412dc8
 --- /dev/null
 +++ b/src/common/BrokerBandwidth.cpp
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,239 @@
 +/*
 + *  SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -82,6 +167,9 @@ index 0000000..d8b7c2e
 +#include <algorithm>
 +#include <charconv>
 +#include <chrono>
++#include <deque>
++#include <exception>
++#include <initializer_list>
 +#include <memory>
 +#include <random>
 +#include <utility>
@@ -108,6 +196,128 @@ index 0000000..d8b7c2e
 +  reply.append(data, bytes);
 +  return bytes;
 +}
++
++std::optional<uint32_t> SendRequest(const std::string& url,
++                                    std::initializer_list<std::string> requestHeaders,
++                                    const std::atomic<bool>& stopping)
++{
++  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
++  if (!curl)
++    return std::nullopt;
++  curl_slist* headers = nullptr;
++  for (const auto& header : requestHeaders)
++  {
++    auto* next = curl_slist_append(headers, header.c_str());
++    if (!next)
++    {
++      curl_slist_free_all(headers);
++      return std::nullopt;
++    }
++    headers = next;
++  }
++  std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> ownedHeaders(headers, curl_slist_free_all);
++  std::string reply;
++  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
++  curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
++  curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, "");
++  curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "*");
++  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 300L);
++  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 800L);
++  curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
++  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, ReadReply);
++  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &reply);
++
++  // Poll in short intervals so stopping playback can cancel an in-flight request.
++  std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(curl_multi_init(), curl_multi_cleanup);
++  if (!multi || curl_multi_add_handle(multi.get(), curl.get()) != CURLM_OK)
++    return std::nullopt;
++  bool complete = false;
++  int running;
++  while (!stopping.load() && curl_multi_perform(multi.get(), &running) == CURLM_OK)
++  {
++    if (!running)
++    {
++      int pending;
++      const auto* message = curl_multi_info_read(multi.get(), &pending);
++      complete = message && message->msg == CURLMSG_DONE && message->data.result == CURLE_OK;
++      break;
++    }
++    if (curl_multi_poll(multi.get(), nullptr, 0, 25, nullptr) != CURLM_OK)
++      break;
++  }
++  curl_multi_remove_handle(multi.get(), curl.get());
++  if (!complete)
++    return std::nullopt;
++  long status = 0;
++  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
++  if (status != 200 || reply.size() < 2 || reply.back() != '\n')
++    return std::nullopt;
++  uint32_t limit = 0;
++  const char* end = reply.data() + reply.size() - 1;
++  const auto result = std::from_chars(reply.data(), end, limit);
++  if (result.ec != std::errc() || result.ptr != end)
++    return std::nullopt;
++  return limit;
++}
++
++struct ReleasedLease
++{
++  std::string endpoint;
++  std::string token;
++  std::string session;
++};
++
++// One worker for best-effort releases. Join on add-on unload, never detach code
++// that could still be executing there after the add-on library has unloaded.
++class ReleaseQueue
++{
++public:
++  ~ReleaseQueue()
++  {
++    {
++      std::lock_guard<std::mutex> lock(m_mutex);
++      m_stopping = true;
++    }
++    m_wakeup.notify_one();
++    m_worker.join();
++  }
++
++  void Add(ReleasedLease lease)
++  {
++    {
++      std::lock_guard<std::mutex> lock(m_mutex);
++      if (m_pending.size() == 32)
++        m_pending.pop_front(); // The broker expires a dropped release.
++      m_pending.push_back(std::move(lease));
++    }
++    m_wakeup.notify_one();
++  }
++
++private:
++  void Run()
++  {
++    std::unique_lock<std::mutex> lock(m_mutex);
++    while (true)
++    {
++      m_wakeup.wait(lock, [this] { return m_stopping.load() || !m_pending.empty(); });
++      if (m_stopping.load())
++        return;
++      auto lease = std::move(m_pending.front());
++      m_pending.pop_front();
++      lock.unlock();
++      SendRequest(lease.endpoint + "/isa/v1/release",
++                  {"X-Broker-Control: " + lease.token, "X-Broker-Session: " + lease.session},
++                  m_stopping);
++      lock.lock();
++    }
++  }
++
++  std::deque<ReleasedLease> m_pending;
++  std::mutex m_mutex;
++  std::condition_variable m_wakeup;
++  std::atomic<bool> m_stopping{false};
++  std::thread m_worker{[this] { Run(); }};
++};
 +} // namespace
 +
 +namespace CHOOSER
@@ -133,20 +343,30 @@ index 0000000..d8b7c2e
 +      m_endpoint.find('/', authorityStart + 3) != std::string::npos)
 +    return;
 +
-+  if (auto limit = Request(false))
++  if (auto limit = Request())
 +    m_limit.store(*limit);
 +  m_thread = std::thread([this] { Renew(); });
 +}
 +
 +BrokerBandwidth::~BrokerBandwidth()
 +{
++  if (!m_thread.joinable())
++    return;
 +  {
 +    std::lock_guard<std::mutex> lock(m_mutex);
 +    m_stopping = true;
 +  }
 +  m_wakeup.notify_one();
-+  if (m_thread.joinable())
-+    m_thread.join();
++  m_thread.join();
++  try
++  {
++    static ReleaseQueue releases;
++    releases.Add({std::move(m_endpoint), std::move(m_token), std::move(m_session)});
++  }
++  catch (const std::exception&)
++  {
++    // The broker will expire the lease if the release cannot be queued.
++  }
 +}
 +
 +void BrokerBandwidth::Report(uint32_t videoBps, uint32_t lowestVideoBps)
@@ -158,64 +378,27 @@ index 0000000..d8b7c2e
 +void BrokerBandwidth::Renew()
 +{
 +  std::unique_lock<std::mutex> lock(m_mutex);
-+  while (!m_wakeup.wait_for(lock, std::chrono::seconds(2), [this] { return m_stopping; }))
++  while (!m_wakeup.wait_for(lock, std::chrono::seconds(2), [this] { return m_stopping.load(); }))
 +  {
 +    lock.unlock();
-+    if (auto limit = Request(false))
++    if (auto limit = Request())
 +      m_limit.store(*limit);
 +    lock.lock();
 +  }
-+  lock.unlock();
-+  Request(true);
 +}
 +
-+std::optional<uint32_t> BrokerBandwidth::Request(bool release)
++std::optional<uint32_t> BrokerBandwidth::Request()
 +{
-+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-+  if (!curl)
-+    return std::nullopt;
-+  const std::string url = m_endpoint + (release ? "/isa/v1/release" : "/isa/v1/lease");
-+  curl_slist* headers = nullptr;
-+  for (const auto& header : {"X-Broker-Control: " + m_token, "X-Broker-Session: " + m_session,
-+                             "X-Broker-Video-Bps: " + std::to_string(m_videoBps.load()),
-+                             "X-Broker-Lowest-Video-Bps: " + std::to_string(m_lowestVideoBps.load())})
-+  {
-+    auto* next = curl_slist_append(headers, header.c_str());
-+    if (!next)
-+    {
-+      curl_slist_free_all(headers);
-+      return std::nullopt;
-+    }
-+    headers = next;
-+  }
-+  std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> ownedHeaders(headers, curl_slist_free_all);
-+  std::string reply;
-+  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-+  curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
-+  curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, "");
-+  curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "*");
-+  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 300L);
-+  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 800L);
-+  curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-+  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, ReadReply);
-+  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &reply);
-+  if (curl_easy_perform(curl.get()) != CURLE_OK)
-+    return std::nullopt;
-+  long status = 0;
-+  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
-+  if (status != 200 || reply.size() < 2 || reply.back() != '\n')
-+    return std::nullopt;
-+  uint32_t limit = 0;
-+  const char* end = reply.data() + reply.size() - 1;
-+  const auto result = std::from_chars(reply.data(), end, limit);
-+  if (result.ec != std::errc() || result.ptr != end)
-+    return std::nullopt;
-+  return limit;
++  return SendRequest(m_endpoint + "/isa/v1/lease",
++                     {"X-Broker-Control: " + m_token, "X-Broker-Session: " + m_session,
++                      "X-Broker-Video-Bps: " + std::to_string(m_videoBps.load()),
++                      "X-Broker-Lowest-Video-Bps: " + std::to_string(m_lowestVideoBps.load())},
++                     m_stopping);
 +}
 +} // namespace CHOOSER
 diff --git a/src/common/BrokerBandwidth.h b/src/common/BrokerBandwidth.h
 new file mode 100644
-index 0000000..a950fd8
+index 0000000..92cd02b
 --- /dev/null
 +++ b/src/common/BrokerBandwidth.h
 @@ -0,0 +1,40 @@
@@ -244,7 +427,7 @@ index 0000000..a950fd8
 +  void Report(uint32_t videoBps, uint32_t lowestVideoBps);
 +
 +private:
-+  std::optional<uint32_t> Request(bool release);
++  std::optional<uint32_t> Request();
 +  void Renew();
 +
 +  std::string m_endpoint;
@@ -255,7 +438,7 @@ index 0000000..a950fd8
 +  std::atomic<uint32_t> m_lowestVideoBps{0};
 +  std::mutex m_mutex;
 +  std::condition_variable m_wakeup;
-+  bool m_stopping{false};
++  std::atomic<bool> m_stopping{false};
 +  std::thread m_thread;
 +};
 +} // namespace CHOOSER
@@ -279,41 +462,78 @@ index cc9f5a9..1bc48b2 100644
    Chooser.h
    ChooserAskQuality.h
    ChooserDefault.h
+diff --git a/src/common/Chooser.h b/src/common/Chooser.h
+index 57c91d7..a403fd5 100644
+--- a/src/common/Chooser.h
++++ b/src/common/Chooser.h
+@@ -79,6 +79,9 @@ public:
+    */
+   virtual void SetDownloadSpeed(const double speed) {}
+ 
++  virtual void ConfigureBroker(const std::string& manifestUrl) {}
++  virtual bool HasBrokerLimit() const { return false; }
++
+   /*!
+    * \brief Get the stream selection mode. Determine whether to provide the user
+    *        with the ability to choose a/v tracks from Kodi GUI settings while
 diff --git a/src/common/ChooserDefault.cpp b/src/common/ChooserDefault.cpp
-index 0b4e644..a3509d2 100644
+index 0b4e644..eb1ec28 100644
 --- a/src/common/ChooserDefault.cpp
 +++ b/src/common/ChooserDefault.cpp
-@@ -21,6 +21,8 @@
- #include <numeric>
- #include <string_view>
+@@ -83,6 +83,21 @@ void CRepresentationChooserDefault::Initialize(const ADP::KODI_PROPS::ChooserPro
+            m_ignoreScreenResChange);
+ }
  
-+#include <kodi/AddonBase.h>
-+
- using namespace CHOOSER;
- using namespace PLAYLIST;
- 
-@@ -49,6 +51,11 @@ void CRepresentationChooserDefault::Initialize(const ADP::KODI_PROPS::ChooserPro
-   m_bandwidthMin = settings.GetBandwidthMin();
-   m_bandwidthMax = settings.GetBandwidthMax();
- 
-+  const auto endpoint = kodi::addon::GetSettingString("adaptivestream.broker.endpoint");
-+  const auto token = kodi::addon::GetSettingString("adaptivestream.broker.token");
-+  if (!endpoint.empty() && !token.empty())
++void CRepresentationChooserDefault::ConfigureBroker(const std::string& manifestUrl)
++{
++  const auto& settings = CSrvBroker::GetSettings();
++  const auto endpoint = settings.GetBrokerEndpoint();
++  const auto token = settings.GetBrokerToken();
++  const auto prefix = settings.GetBrokerManifestPrefix();
++  if (!endpoint.empty() && !token.empty() && manifestUrl.compare(0, prefix.size(), prefix) == 0)
 +    m_brokerBandwidth = std::make_unique<BrokerBandwidth>(endpoint, token);
++}
 +
-   m_ignoreScreenRes = settings.IsIgnoreScreenRes();
-   m_ignoreScreenResChange = settings.IsIgnoreScreenResChange();
++bool CRepresentationChooserDefault::HasBrokerLimit() const
++{
++  return m_brokerBandwidth && m_brokerBandwidth->Limit() != 0;
++}
++
+ void CRepresentationChooserDefault::SetSecureSession(const bool isSecureSession)
+ {
+   m_isSecureSession = isSecureSession;
+@@ -96,6 +111,7 @@ void CRepresentationChooserDefault::PostInit()
  
-@@ -193,14 +200,24 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
+   RefreshResolution();
+ 
++  std::lock_guard<std::mutex> lock(m_bandwidthMutex);
+   if (!m_bandwidthInitAuto)
+   {
+     m_bandwidthCurrent = std::max(m_bandwidthInit, m_bandwidthMin);
+@@ -159,6 +175,7 @@ void CRepresentationChooserDefault::RefreshResolution()
+ 
+ void CRepresentationChooserDefault::SetDownloadSpeed(const double speed)
+ {
++  std::lock_guard<std::mutex> lock(m_bandwidthMutex);
+   m_downloadSpeedChron.push_back(speed);
+ 
+   // Calculate the average speed of last 10 download speeds
+@@ -193,14 +210,30 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
      CheckResolution();
  
    CRepresentationSelector selector(m_screenWidth, m_screenHeight);
-+  uint32_t available = m_bandwidthCurrentLimited;
++  uint32_t available;
++  uint32_t measured;
++  {
++    std::lock_guard<std::mutex> lock(m_bandwidthMutex);
++    available = m_bandwidthCurrentLimited;
++    measured = m_bandwidthCurrent;
++  }
 +  const uint32_t brokerLimit = m_brokerBandwidth ? m_brokerBandwidth->Limit() : 0;
 +  if (brokerLimit)
 +  {
 +    if (available == 0)
-+      available = std::max(m_bandwidthCurrent, m_bandwidthInit);
++      available = std::max(measured, m_bandwidthInit);
 +    if (m_bandwidthMax)
 +      available = std::min(available, m_bandwidthMax);
 +    available = std::min(available, brokerLimit);
@@ -331,7 +551,7 @@ index 0b4e644..a3509d2 100644
  
    CRepresentation* nextRep{nullptr};
    int bestScore{-1};
-@@ -209,7 +226,7 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
+@@ -209,7 +242,7 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
    {
      int score{std::abs(rep->GetWidth() * rep->GetHeight() - m_screenWidth * m_screenHeight)};
  
@@ -340,9 +560,16 @@ index 0b4e644..a3509d2 100644
      {
        if (rep->GetBandwidth() > bandwidth)
          continue;
-@@ -232,6 +249,11 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
-     LOG::Log(LOGDEBUG, "[Repr. chooser] Current average bandwidth: %u bit/s (filtered to %u bit/s)",
-              m_bandwidthCurrent, bandwidth);
+@@ -229,9 +262,16 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
+ 
+   if (isVideoStreamType) // Only video, to avoid fill too much the log
+   {
+-    LOG::Log(LOGDEBUG, "[Repr. chooser] Current average bandwidth: %u bit/s (filtered to %u bit/s)",
+-             m_bandwidthCurrent, bandwidth);
++    LOG::Log(LOGDEBUG,
++             "[Repr. chooser] Average bandwidth: %u bit/s, broker ceiling: %u bit/s, "
++             "video allowance: %u bit/s",
++             measured, brokerLimit, bandwidth);
      LogDetails(currentRep, nextRep);
 +    if (m_brokerBandwidth && nextRep)
 +    {
@@ -353,25 +580,58 @@ index 0b4e644..a3509d2 100644
  
    if (m_isForceStartsMaxRes)
 diff --git a/src/common/ChooserDefault.h b/src/common/ChooserDefault.h
-index ad53f36..e871320 100644
+index ad53f36..d0fb1b3 100644
 --- a/src/common/ChooserDefault.h
 +++ b/src/common/ChooserDefault.h
-@@ -11,7 +11,10 @@
+@@ -9,9 +9,12 @@
+ #pragma once
+ 
  #include "Chooser.h"
++#include "BrokerBandwidth.h"
  
  #include <chrono>
-+#include "BrokerBandwidth.h"
-+
  #include <deque>
 +#include <memory>
++#include <mutex>
  #include <optional>
  #include <utility>
  
-@@ -74,6 +77,7 @@ protected:
+@@ -32,6 +35,8 @@ public:
+   virtual void PostInit() override;
+ 
+   void SetDownloadSpeed(const double speed) override;
++  void ConfigureBroker(const std::string& manifestUrl) override;
++  bool HasBrokerLimit() const override;
+ 
+   PLAYLIST::CRepresentation* GetNextRepresentation(PLAYLIST::CAdaptationSet* adp,
+                                                    PLAYLIST::CRepresentation* currentRep) override;
+@@ -74,6 +79,8 @@ protected:
    uint32_t m_bandwidthInit{0};
  
    std::deque<double> m_downloadSpeedChron;
++  std::mutex m_bandwidthMutex;
 +  std::unique_ptr<BrokerBandwidth> m_brokerBandwidth;
  };
  
  } // namespace CHOOSER
+diff --git a/src/test/CMakeLists.txt b/src/test/CMakeLists.txt
+index 693b4d0..a6c9838 100644
+--- a/src/test/CMakeLists.txt
++++ b/src/test/CMakeLists.txt
+@@ -21,6 +21,7 @@ add_executable(${BINARY}
+     ../common/AdaptiveTree.cpp
+     ../common/AdaptiveTreeFactory.cpp
+     ../common/AdaptiveUtils.cpp
++    ../common/BrokerBandwidth.cpp
+     ../common/Chooser.cpp
+     ../common/ChooserAskQuality.cpp
+     ../common/ChooserDefault.cpp
+@@ -51,7 +52,7 @@ add_executable(${BINARY}
+     ../utils/XMLUtils.cpp
+     )
+ 
+-target_link_libraries(${BINARY} PRIVATE ${BENTO4_LIBRARIES} ${PUGIXML_LIBRARIES} ${GTEST_LIBRARIES} Threads::Threads ${CMAKE_DL_LIBS})
++target_link_libraries(${BINARY} PRIVATE ${BENTO4_LIBRARIES} ${PUGIXML_LIBRARIES} ${GTEST_LIBRARIES} CURL::libcurl Threads::Threads ${CMAKE_DL_LIBS})
+ 
+ set(TEST_DATA_DIR "${CMAKE_SOURCE_DIR}/src/test/manifests")
+ add_test(NAME manifest_tests COMMAND ${BINARY} "${TEST_DATA_DIR}")
