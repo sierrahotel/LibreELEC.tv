@@ -120,10 +120,26 @@ index b065196..75a29b8 100644
    std::pair<int, int> GetResMax() const;
    std::pair<int, int> GetResSecureMax() const;
 diff --git a/src/Session.cpp b/src/Session.cpp
-index f2b0f1e..fa2db02 100644
+index f2b0f1e..90d0581 100644
 --- a/src/Session.cpp
 +++ b/src/Session.cpp
-@@ -229,6 +229,7 @@ bool CSession::Initialize()
+@@ -66,6 +66,7 @@ CSession::CSession(const std::string& manifestUrl) : m_manifestUrl(manifestUrl)
+ CSession::~CSession()
+ {
+   LOG::Log(LOGDEBUG, "CSession::~CSession()");
++  RequestStop();
+   DeleteStreams();
+   DisposeDecrypter();
+ 
+@@ -222,6 +223,7 @@ bool CSession::Initialize()
+     return false;
+ 
+   m_adaptiveTree->Configure(m_reprChooser, supportedKeySystems, manifestUpdateParam);
++  m_adaptiveTree->SetPlaybackStopFlag(m_playbackStopping);
+ 
+   if (!m_adaptiveTree->Open(manifestResp.effectiveUrl, manifestResp.headers, manifestResp.data))
+   {
+@@ -229,6 +231,7 @@ bool CSession::Initialize()
      return false;
    }
  
@@ -131,11 +147,74 @@ index f2b0f1e..fa2db02 100644
    m_adaptiveTree->PostOpen();
    m_reprChooser->PostInit();
  
+diff --git a/src/Session.h b/src/Session.h
+index c4bd77a..a765c49 100644
+--- a/src/Session.h
++++ b/src/Session.h
+@@ -30,6 +30,9 @@ public:
+   CSession(const std::string& manifestUrl);
+   virtual ~CSession();
+ 
++  void RequestStop() { m_playbackStopping.store(true); }
++  bool IsStopping() const { return m_playbackStopping.load(); }
++
+   void DeleteStreams();
+ 
+   /*! \brief Initialize the session
+@@ -344,6 +347,7 @@ protected:
+                                    std::vector<std::string_view> keySystems);
+ 
+ private:
++  std::atomic<bool> m_playbackStopping{false};
+   std::string m_manifestUrl;
+   std::vector<uint8_t> m_serverCertificate;
+   std::unique_ptr<kodi::tools::CDllHelper> m_dllHelper;
 diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
-index 056ab47..39156ad 100644
+index 056ab47..8505278 100644
 --- a/src/common/AdaptiveStream.cpp
 +++ b/src/common/AdaptiveStream.cpp
-@@ -209,8 +209,13 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+@@ -120,7 +120,7 @@ bool adaptive::AdaptiveStream::DownloadSegment(const DownloadInfo& downloadInfo)
+ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+                                             std::vector<uint8_t>* downloadData)
+ {
+-  if (downloadInfo.m_url.empty())
++  if (downloadInfo.m_url.empty() || m_tree->IsStopping())
+     return false;
+ 
+   std::string url = downloadInfo.m_url;
+@@ -132,10 +132,14 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+   // Append stream parameters
+   URL::AppendParameters(url, m_streamParams);
+ 
+-  CURL::CUrl curl{url};
++  const auto* stopping =
++      m_tree->GetTreeType() == TreeType::DASH ? m_tree->GetPlaybackStopFlag() : nullptr;
++  CURL::CUrl curl{url, stopping};
+   curl.AddHeaders(headers);
+ 
+   int statusCode = curl.Open(true);
++  if (m_tree->IsStopping())
++    return false;
+ 
+   if (statusCode == -1)
+     LOG::Log(LOGERROR, "[AS-%u] Download failed, internal error: %s", clsId, url.c_str());
+@@ -153,12 +157,14 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+       size_t bytesRead{0};
+ 
+       downloadStatus = curl.ReadChunk(bufferData.data(), CURL::BUFFER_SIZE_32, bytesRead);
++      if (m_tree->IsStopping())
++        return false;
+ 
+       if (downloadStatus == CURL::ReadStatus::CHUNK_READ)
+       {
+         if (downloadData) // Write the data in to the string
+         {
+-          downloadData->insert(downloadData->end(), bufferData.begin(), bufferData.end());
++          downloadData->insert(downloadData->end(), bufferData.begin(), bufferData.begin() + bytesRead);
+         }
+         else // Write the data to the segment buffer
+         {
+@@ -209,8 +215,13 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
        // Small files are usually subtitles and their download speed are inaccurate
        // by causing side effects in the average bandwidth so we ignore them.
        static const size_t minSize{512 * 1024}; // 512 Kbyte
@@ -151,6 +230,124 @@ index 056ab47..39156ad 100644
  
        LOG::Log(LOGDEBUG, "[AS-%u] Download finished: %s (downloaded %zu byte, speed %0.2lf byte/s)",
                 clsId, url.c_str(), totalBytesRead, downloadSpeed);
+@@ -392,10 +403,11 @@ void AdaptiveStream::worker()
+ 
+       // Download errors may occur e.g. due to unstable connection, server overloading, ...
+       // then we try downloading the segment more times before aborting playback
+-      while (state_ != STOPPED)
++      while (state_ != STOPPED && !m_tree->IsStopping())
+       {
+         isSegmentDownloaded = DownloadSegment(downloadInfo);
+-        if (isSegmentDownloaded || downloadAttempts == maxAttempts || state_ == STOPPED)
++        if (isSegmentDownloaded || downloadAttempts == maxAttempts || state_ == STOPPED ||
++            m_tree->IsStopping())
+           break;
+ 
+         //! @todo: forcing thread sleep block the thread also while the state_ / thread_stop_ change values
+diff --git a/src/common/AdaptiveTree.cpp b/src/common/AdaptiveTree.cpp
+index 6fde481..ffcc416 100644
+--- a/src/common/AdaptiveTree.cpp
++++ b/src/common/AdaptiveTree.cpp
+@@ -255,13 +255,7 @@ namespace adaptive
+ 
+   AdaptiveTree::TreeUpdateThread::~TreeUpdateThread()
+   {
+-    // assert(m_waitQueue == 0); // Debug only, missing resume
+-
+-    // We assume that Stop() method has been called before the deconstruction
+-    m_threadStop = true;
+-
+-    if (m_thread.joinable())
+-      m_thread.join();
++    Stop();
+   }
+ 
+   void AdaptiveTree::TreeUpdateThread::Initialize(AdaptiveTree* tree)
+@@ -277,7 +271,8 @@ namespace adaptive
+   {
+     std::unique_lock<std::mutex> updLck(m_updMutex);
+ 
+-    while (m_tree->m_updateInterval != NO_VALUE && m_tree->m_updateInterval > 0 && !m_threadStop)
++    while (m_tree->m_updateInterval != NO_VALUE && m_tree->m_updateInterval > 0 && !m_threadStop &&
++           !m_tree->IsStopping())
+     {
+       auto nowTime = std::chrono::steady_clock::now();
+ 
+@@ -287,17 +282,19 @@ namespace adaptive
+       m_cvUpdInterval.wait_for(updLck, intervalMs,
+                                [&nowTime, &intervalMs, this] {
+                                  return std::chrono::steady_clock::now() - nowTime >= intervalMs ||
+-                                        m_threadStop;
++                                        m_threadStop || m_tree->IsStopping();
+                                });
+ 
+       updLck.unlock();
+       // If paused, wait until last "Resume" will be called
+       std::unique_lock<std::mutex> lckWait(m_waitMutex);
+-      m_cvWait.wait(lckWait, [&] { return m_waitQueue == 0; });
++      m_cvWait.wait(lckWait, [&] { return m_waitQueue == 0 || m_threadStop; });
+       if (m_threadStop)
+         break;
+ 
+       updLck.lock();
++      if (m_threadStop || m_tree->IsStopping())
++        break;
+ 
+       // Store the interval before it is cleared, skipping a value that a parser
+       // lowered as a temporary backoff
+@@ -334,10 +331,17 @@ namespace adaptive
+   void AdaptiveTree::TreeUpdateThread::Stop()
+   {
+     m_threadStop = true;
+-    // If an update is already in progress wait until exit
+-    std::lock_guard<std::mutex> updLck{m_updMutex};
+-    m_cvUpdInterval.notify_all();
+-    m_cvWait.notify_all();
++    {
++      // An in-flight update can observe shutdown before this lock is available.
++      std::lock_guard<std::mutex> updLck{m_updMutex};
++      m_cvUpdInterval.notify_all();
++    }
++    {
++      std::lock_guard<std::mutex> waitLck{m_waitMutex};
++      m_cvWait.notify_all();
++    }
++    if (m_thread.joinable())
++      m_thread.join();
+   }
+ 
+   } // namespace adaptive
+diff --git a/src/common/AdaptiveTree.h b/src/common/AdaptiveTree.h
+index 711deff..28b4b99 100644
+--- a/src/common/AdaptiveTree.h
++++ b/src/common/AdaptiveTree.h
+@@ -102,6 +102,9 @@ public:
+    * \brief Performs operations to stop running process and release resources.
+    */
+   virtual void Uninitialize();
++  void SetPlaybackStopFlag(const std::atomic<bool>& flag) { m_playbackStopping = &flag; }
++  const std::atomic<bool>* GetPlaybackStopFlag() const { return m_playbackStopping; }
++  bool IsStopping() const { return m_playbackStopping && m_playbackStopping->load(); }
+ 
+   /*!
+    * \brief Open manifest data for parsing.
+@@ -314,7 +317,7 @@ public:
+     std::condition_variable m_cvUpdInterval;
+     std::mutex m_waitMutex;
+     std::condition_variable m_cvWait;
+-    bool m_threadStop{false};
++    std::atomic<bool> m_threadStop{false};
+     bool m_resetInterval{false};
+   };
+ 
+@@ -391,6 +394,7 @@ protected:
+   // before each update, a parser that backs off has no other usable base value.
+   std::atomic<uint64_t> m_lastValidUpdateInterval{0};
+   TreeUpdateThread m_updThread;
++  const std::atomic<bool>* m_playbackStopping{nullptr};
+   std::atomic<std::chrono::time_point<std::chrono::system_clock>> lastUpdated_{std::chrono::system_clock::now()};
+ 
+   // Optionals URL parameters to add to the manifest update requests
 diff --git a/src/common/BrokerBandwidth.cpp b/src/common/BrokerBandwidth.cpp
 new file mode 100644
 index 0000000..61c7284
@@ -613,11 +810,115 @@ index ad53f36..d0fb1b3 100644
  };
  
  } // namespace CHOOSER
+diff --git a/src/main.cpp b/src/main.cpp
+index 0469ae0..a9c2eeb 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -41,13 +41,13 @@ bool CInputStreamAdaptive::Open(const kodi::addon::InputstreamProperty& props)
+ 
+   CSrvBroker::GetInstance()->Init(props.GetProperties());
+ 
+-  m_session = std::make_shared<CSession>(url);
++  std::atomic_store(&m_session, std::make_shared<CSession>(url));
+   m_session->SetVideoResolution(m_currentVideoWidth, m_currentVideoHeight, m_currentVideoMaxWidth,
+                                 m_currentVideoMaxHeight);
+ 
+   if (!m_session->Initialize())
+   {
+-    m_session = nullptr;
++    std::atomic_store(&m_session, std::shared_ptr<CSession>{});
+     return false;
+   }
+   return true;
+@@ -56,7 +56,14 @@ bool CInputStreamAdaptive::Open(const kodi::addon::InputstreamProperty& props)
+ void CInputStreamAdaptive::Close(void)
+ {
+   LOG::Log(LOGDEBUG, "Close()");
+-  m_session = nullptr;
++  if (auto session = std::atomic_exchange(&m_session, std::shared_ptr<CSession>{}))
++    session->RequestStop();
++}
++
++void CInputStreamAdaptive::DemuxAbort()
++{
++  if (auto session = std::atomic_load(&m_session))
++    session->RequestStop();
+ }
+ 
+ bool CInputStreamAdaptive::GetStreamIds(std::vector<unsigned int>& ids)
+@@ -332,7 +339,7 @@ bool CInputStreamAdaptive::OpenStream(int streamid)
+ 
+ DEMUX_PACKET* CInputStreamAdaptive::DemuxRead(void)
+ {
+-  if (!m_session)
++  if (!m_session || m_session->IsStopping())
+     return NULL;
+ 
+   m_session->OnDemuxRead();
+diff --git a/src/main.h b/src/main.h
+index aa2fce9..24da7e2 100644
+--- a/src/main.h
++++ b/src/main.h
+@@ -35,6 +35,7 @@ public:
+   void EnableStream(int streamid, bool enable) override;
+   bool OpenStream(int streamid) override;
+   DEMUX_PACKET* DemuxRead() override;
++  void DemuxAbort() override;
+   bool DemuxSeekTime(double time, bool backwards, double& startpts) override;
+   void SetVideoResolution(unsigned int width,
+                           unsigned int height,
+@@ -53,7 +54,7 @@ public:
+   bool SeekChapter(int ch) override;
+ #endif
+ 
+-  std::shared_ptr<SESSION::CSession> GetSession() { return m_session; };
++  std::shared_ptr<SESSION::CSession> GetSession() { return std::atomic_load(&m_session); }
+ 
+ private:
+   std::shared_ptr<SESSION::CSession> m_session{nullptr};
+diff --git a/src/parser/DASHTree.cpp b/src/parser/DASHTree.cpp
+index 1409699..7d7c8f8 100644
+--- a/src/parser/DASHTree.cpp
++++ b/src/parser/DASHTree.cpp
+@@ -1570,7 +1570,7 @@ bool adaptive::CDashTree::DownloadManifestUpd(std::string_view url,
+                                               const std::vector<std::string>& respHeaders,
+                                               UTILS::CURL::HTTPResponse& resp)
+ {
+-  return CURL::DownloadFile(url, reqHeaders, respHeaders, resp);
++  return CURL::DownloadFile(url, reqHeaders, respHeaders, resp, GetPlaybackStopFlag());
+ }
+ 
+ void adaptive::CDashTree::OnRequestSegments(PLAYLIST::CPeriod* period,
+@@ -1586,6 +1586,8 @@ void adaptive::CDashTree::OnRequestSegments(PLAYLIST::CPeriod* period,
+ //! @todo: check updated variables that are not thread safe
+ void adaptive::CDashTree::OnUpdateSegments()
+ {
++  if (IsStopping())
++    return;
+   lastUpdated_ = std::chrono::system_clock::now();
+ 
+   std::unique_ptr<CDashTree> updateTree{std::move(Clone())};
+@@ -1622,6 +1624,7 @@ void adaptive::CDashTree::OnUpdateSegments()
+   // Download and open the manifest update
+   CURL::HTTPResponse resp;
+   if (!DownloadManifestUpd(manifestUrl, m_manifestHeaders, {"etag", "last-modified"}, resp) ||
++      IsStopping() ||
+       !updateTree->Open(resp.effectiveUrl, resp.headers, resp.data))
+   {
+     return;
 diff --git a/src/test/CMakeLists.txt b/src/test/CMakeLists.txt
-index 693b4d0..a6c9838 100644
+index 693b4d0..ba4c4e6 100644
 --- a/src/test/CMakeLists.txt
 +++ b/src/test/CMakeLists.txt
-@@ -21,6 +21,7 @@ add_executable(${BINARY}
+@@ -8,6 +8,7 @@ add_executable(${BINARY}
+     TestMain.cpp
+     TestDASHTree.cpp
+     TestHLSTree.cpp
++    TestLoopbackTransfer.cpp
+     TestSmoothTree.cpp
+     TestHelper.cpp
+     TestUtils.cpp
+@@ -21,6 +22,7 @@ add_executable(${BINARY}
      ../common/AdaptiveTree.cpp
      ../common/AdaptiveTreeFactory.cpp
      ../common/AdaptiveUtils.cpp
@@ -625,7 +926,14 @@ index 693b4d0..a6c9838 100644
      ../common/Chooser.cpp
      ../common/ChooserAskQuality.cpp
      ../common/ChooserDefault.cpp
-@@ -51,7 +52,7 @@ add_executable(${BINARY}
+@@ -45,13 +47,14 @@ add_executable(${BINARY}
+     ../utils/CurlUtils.cpp
+     ../utils/DigestMD5Utils.cpp
+     ../utils/FileUtils.cpp
++    ../utils/LoopbackTransfer.cpp
+     ../utils/StringUtils.cpp
+     ../utils/UrlUtils.cpp
+     ../utils/Utils.cpp
      ../utils/XMLUtils.cpp
      )
  
@@ -634,3 +942,581 @@ index 693b4d0..a6c9838 100644
  
  set(TEST_DATA_DIR "${CMAKE_SOURCE_DIR}/src/test/manifests")
  add_test(NAME manifest_tests COMMAND ${BINARY} "${TEST_DATA_DIR}")
+diff --git a/src/test/TestLoopbackTransfer.cpp b/src/test/TestLoopbackTransfer.cpp
+new file mode 100644
+index 0000000..d101597
+--- /dev/null
++++ b/src/test/TestLoopbackTransfer.cpp
+@@ -0,0 +1,26 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "utils/LoopbackTransfer.h"
++
++#include <gtest/gtest.h>
++
++using UTILS::CURL::LoopbackTransfer;
++
++TEST(LoopbackTransferTest, OnlyUsesLoopbackHttp)
++{
++  EXPECT_TRUE(LoopbackTransfer::Supports("http://127.0.0.1:8095/https://origin.invalid/live.mpd"));
++  EXPECT_TRUE(LoopbackTransfer::Supports("http://[::1]:8095/live.mpd"));
++  EXPECT_FALSE(LoopbackTransfer::Supports("http://127.0.0.1:8095@origin.invalid/live.mpd"));
++  EXPECT_FALSE(LoopbackTransfer::Supports("https://127.0.0.1:8095/live.mpd"));
++  EXPECT_FALSE(LoopbackTransfer::Supports("http://127.0.0.1:8095/live.mpd|Referer=test"));
++}
++
++TEST(LoopbackTransferTest, CancelledTransferDoesNotOpen)
++{
++  const std::atomic<bool> stopping{true};
++  LoopbackTransfer transfer("http://127.0.0.1:8095/live.mpd", stopping);
++  EXPECT_EQ(transfer.Open(), -1);
++  EXPECT_TRUE(transfer.Failed());
++}
+diff --git a/src/utils/CMakeLists.txt b/src/utils/CMakeLists.txt
+index a77b809..e04e93c 100644
+--- a/src/utils/CMakeLists.txt
++++ b/src/utils/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES
+   CurlUtils.cpp
+   DigestMD5Utils.cpp
+   FileUtils.cpp
++  LoopbackTransfer.cpp
+   StringUtils.cpp
+   UrlUtils.cpp
+   Utils.cpp
+@@ -17,6 +18,7 @@ set(HEADERS
+   CurlUtils.h
+   DigestMD5Utils.h
+   FileUtils.h
++  LoopbackTransfer.h
+   log.h
+   StringUtils.h
+   UrlUtils.h
+diff --git a/src/utils/CurlUtils.cpp b/src/utils/CurlUtils.cpp
+index a3f5b96..8136e27 100644
+--- a/src/utils/CurlUtils.cpp
++++ b/src/utils/CurlUtils.cpp
+@@ -7,6 +7,11 @@
+  */
+ 
+ #include "CurlUtils.h"
++#include "LoopbackTransfer.h"
++
++#ifndef INPUTSTREAM_TEST_BUILD
++#include <kodi/Network.h>
++#endif
+ 
+ #include "Base64Utils.h"
+ #include "StringUtils.h"
+@@ -181,12 +186,21 @@ void StoreCookies(std::string_view url, const std::vector<std::string>& cookiesS
+ }
+ } // unnamed namespace
+ 
+-UTILS::CURL::CUrl::CUrl(std::string_view url)
++UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping)
+ {
+   if (m_file.CURLCreate(url.data()))
+   {
+     auto& kodiProps = CSrvBroker::GetKodiProps();
+ 
++    if (stopping && !kodiProps.GetConfig().internalCookies && LoopbackTransfer::Supports(url))
++    {
++#ifndef INPUTSTREAM_TEST_BUILD
++      m_loopback = std::make_unique<LoopbackTransfer>(url, *stopping, kodi::network::GetUserAgent());
++#else
++      m_loopback = std::make_unique<LoopbackTransfer>(url, *stopping);
++#endif
++    }
++
+     // Default curl options
+     m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "seekable", "0");
+     m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "acceptencoding", "all"); // Accept all encodings, e.g. gzip, deflate, br
+@@ -220,6 +234,18 @@ UTILS::CURL::CUrl::~CUrl()
+ 
+ int UTILS::CURL::CUrl::Open(bool isMediaStream /* = false */)
+ {
++  if (m_loopback)
++  {
++    const int status = m_loopback->Open();
++    if (status < 300 || status >= 400 || status == 304 ||
++        GetResponseHeader("location").empty())
++      return status;
++
++    // Preserve Kodi's redirect handling for a relay that sends a redirect.
++    if (m_loopback->Failed())
++      return -1;
++    m_loopback.reset();
++  }
+   unsigned int flags = ADDON_READ_NO_CACHE | ADDON_READ_CHUNKED;
+   if (isMediaStream)
+     flags |= ADDON_READ_AUDIO_VIDEO;
+@@ -240,6 +266,8 @@ int UTILS::CURL::CUrl::Open(bool isMediaStream /* = false */)
+ 
+ void UTILS::CURL::CUrl::AddHeader(std::string_view name, std::string_view value)
+ {
++  if (m_loopback)
++    m_loopback->AddHeader(name, value);
+   m_file.CURLAddOption(ADDON_CURL_OPTION_HEADER, name.data(), value.data());
+ }
+ 
+@@ -247,44 +275,66 @@ void UTILS::CURL::CUrl::AddHeaders(const std::map<std::string, std::string>& hea
+ {
+   for (auto& header : headers)
+   {
+-    m_file.CURLAddOption(ADDON_CURL_OPTION_HEADER, header.first, header.second);
++    AddHeader(header.first, header.second);
+   }
+ }
+ 
+ std::string UTILS::CURL::CUrl::GetResponseHeader(std::string_view name)
+ {
++  if (m_loopback)
++  {
++    const auto values = GetResponseHeaders(name);
++    return values.empty() ? std::string{} : values.front();
++  }
+   return m_file.GetPropertyValue(ADDON_FILE_PROPERTY_RESPONSE_HEADER, name.data());
+ }
+ 
+ std::vector<std::string> UTILS::CURL::CUrl::GetResponseHeaders(std::string_view name)
+ {
++  if (m_loopback)
++  {
++    const auto& headers = m_loopback->Headers();
++    const auto range = headers.equal_range(STRING::ToLower(std::string(name)));
++    std::vector<std::string> values;
++    for (auto it = range.first; it != range.second; ++it)
++      values.push_back(it->second);
++    return values;
++  }
+   return m_file.GetPropertyValues(ADDON_FILE_PROPERTY_RESPONSE_HEADER, name.data());
+ }
+ 
+ std::string UTILS::CURL::CUrl::GetEffectiveUrl()
+ {
++  if (m_loopback)
++    return std::string(m_loopback->Url());
+   return m_file.GetPropertyValue(ADDON_FILE_PROPERTY_EFFECTIVE_URL, "");
+ }
+ 
+ ReadStatus UTILS::CURL::CUrl::Read(std::string& data, size_t chunkBufferSize /* = BUFFER_SIZE_32 */)
+ {
++  std::vector<char> bufferData(chunkBufferSize);
+   while (true)
+   {
+-    std::vector<char> bufferData(chunkBufferSize);
+-    ssize_t ret = m_file.Read(bufferData.data(), chunkBufferSize);
+-
+-    if (ret == -1)
+-      return ReadStatus::ERROR;
+-    else if (ret == 0)
+-      return ReadStatus::IS_EOF;
+-
+-    data.append(bufferData.data(), static_cast<size_t>(ret));
+-    m_bytesRead += static_cast<size_t>(ret);
++    size_t bytesRead = 0;
++    const auto status = ReadChunk(bufferData.data(), chunkBufferSize, bytesRead);
++    if (status != ReadStatus::CHUNK_READ)
++      return status;
++    data.append(bufferData.data(), bytesRead);
+   }
+ }
+ 
+ ReadStatus UTILS::CURL::CUrl::ReadChunk(void* buffer, size_t bufferSize, size_t& bytesRead)
+ {
++  if (m_loopback)
++  {
++    bytesRead = m_loopback->Read(buffer, bufferSize);
++    if (m_loopback->Failed())
++      return ReadStatus::ERROR;
++    if (bytesRead == 0)
++      return ReadStatus::IS_EOF;
++    m_bytesRead += bytesRead;
++    return ReadStatus::CHUNK_READ;
++  }
+   ssize_t ret = m_file.Read(buffer, bufferSize);
+   if (ret == -1)
+     return ReadStatus::ERROR;
+@@ -298,15 +348,15 @@ ReadStatus UTILS::CURL::CUrl::ReadChunk(void* buffer, size_t bufferSize, size_t&
+ 
+ double UTILS::CURL::CUrl::GetDownloadSpeed()
+ {
++  if (m_loopback)
++    return m_loopback->Speed();
+   return m_file.GetFileDownloadSpeed();
+ }
+ 
+ bool UTILS::CURL::CUrl::IsChunked()
+ {
+-  std::string transferEncodingStr{
+-      m_file.GetPropertyValue(ADDON_FILE_PROPERTY_RESPONSE_HEADER, "Transfer-Encoding")};
+-  std::string contentLengthStr{
+-      m_file.GetPropertyValue(ADDON_FILE_PROPERTY_RESPONSE_HEADER, "Content-Length")};
++  const std::string transferEncodingStr = GetResponseHeader("Transfer-Encoding");
++  const std::string contentLengthStr = GetResponseHeader("Content-Length");
+   // for HTTP2 connections are always 'chunked', so we use the absence of content-length
+   // to flag this (also implies chunked with HTTP1)
+   return contentLengthStr.empty() || transferEncodingStr.find("hunked") != std::string::npos;
+@@ -314,25 +364,30 @@ bool UTILS::CURL::CUrl::IsChunked()
+ 
+ bool UTILS::CURL::CUrl::IsEOF()
+ {
++  if (m_loopback)
++    return m_loopback->IsEOF();
+   return m_file.AtEnd();
+ }
+ 
+ bool UTILS::CURL::DownloadFile(std::string_view url,
+                                const std::map<std::string, std::string>& reqHeaders,
+                                const std::vector<std::string>& respHeaders,
+-                               HTTPResponse& resp)
++                               HTTPResponse& resp,
++                               const std::atomic<bool>* stopping)
+ {
+   if (url.empty())
+     return false;
+ 
+   size_t retries{3};
+ 
+-  while (retries-- > 0)
++  while (retries-- > 0 && (!stopping || !stopping->load()))
+   {
+-    CURL::CUrl curl{url};
++    CURL::CUrl curl{url, stopping};
+     curl.AddHeaders(reqHeaders);
+ 
+     int statusCode = curl.Open();
++    if (stopping && stopping->load())
++      return false;
+ 
+     if (statusCode == -1)
+     {
+@@ -354,6 +409,8 @@ bool UTILS::CURL::DownloadFile(std::string_view url,
+ 
+       if (curl.Read(resp.data) != CURL::ReadStatus::IS_EOF)
+       {
++        if (stopping && stopping->load())
++          return false;
+         LOG::Log(LOGERROR, "Download failed: %s", statusCode, url.data());
+         break;
+       }
+diff --git a/src/utils/CurlUtils.h b/src/utils/CurlUtils.h
+index 22759bb..f7923bf 100644
+--- a/src/utils/CurlUtils.h
++++ b/src/utils/CurlUtils.h
+@@ -15,8 +15,10 @@
+ #include <kodi/Filesystem.h>
+ #endif
+ 
++#include <atomic>
+ #include <iostream>
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <string_view>
+ 
+@@ -24,6 +26,7 @@ namespace UTILS
+ {
+ namespace CURL
+ {
++class LoopbackTransfer;
+ 
+ enum class ReadStatus
+ {
+@@ -41,7 +44,7 @@ public:
+   * \brief Create CUrl.
+   * \param url The url of the file to download
+   */
+-  CUrl(std::string_view url);
++  CUrl(std::string_view url, const std::atomic<bool>* stopping = nullptr);
+ 
+  /*!
+   * \brief Create CUrl for POST request, if the data are empty, GET will be performed.
+@@ -114,6 +117,7 @@ public:
+   bool IsEOF();
+ 
+ private:
++  std::unique_ptr<LoopbackTransfer> m_loopback;
+   kodi::vfs::CFile m_file;
+   size_t m_bytesRead{0};
+ };
+@@ -153,7 +157,8 @@ struct Cookie
+ bool DownloadFile(std::string_view url,
+                   const std::map<std::string, std::string>& reqHeaders,
+                   const std::vector<std::string>& respHeaders,
+-                  HTTPResponse& resp);
++                  HTTPResponse& resp,
++                  const std::atomic<bool>* stopping = nullptr);
+ 
+ } // namespace CURL
+ } // namespace UTILS
+diff --git a/src/utils/LoopbackTransfer.cpp b/src/utils/LoopbackTransfer.cpp
+new file mode 100644
+index 0000000..370d706
+--- /dev/null
++++ b/src/utils/LoopbackTransfer.cpp
+@@ -0,0 +1,198 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "LoopbackTransfer.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cctype>
++#include <cstring>
++#include <memory>
++#include <utility>
++
++using UTILS::CURL::LoopbackTransfer;
++
++bool LoopbackTransfer::Supports(std::string_view url)
++{
++  if (url.find('|') != std::string_view::npos)
++    return false;
++
++  for (std::string_view prefix : {"http://127.0.0.1", "http://[::1]"})
++  {
++    if (url.substr(0, prefix.size()) == prefix && url.size() > prefix.size())
++    {
++      const char delimiter = url[prefix.size()];
++      if (delimiter == ':' || delimiter == '/')
++      {
++        // Parse the authority too, so a URL with user info cannot disguise a remote host.
++        std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> parsed(curl_url(), curl_url_cleanup);
++        if (!parsed ||
++            curl_url_set(parsed.get(), CURLUPART_URL, std::string(url).c_str(), 0) != CURLUE_OK)
++          return false;
++        char* value = nullptr;
++        if (curl_url_get(parsed.get(), CURLUPART_HOST, &value, 0) != CURLUE_OK)
++          return false;
++        std::unique_ptr<char, decltype(&curl_free)> host(value, curl_free);
++        const std::string_view name(host.get());
++        return name == "127.0.0.1" || name == "[::1]";
++      }
++    }
++  }
++  return false;
++}
++
++LoopbackTransfer::LoopbackTransfer(std::string_view url,
++                                   const std::atomic<bool>& stopping,
++                                   std::string userAgent)
++  : m_stopping(stopping), m_url(url), m_userAgent(std::move(userAgent))
++{
++}
++
++LoopbackTransfer::~LoopbackTransfer()
++{
++  if (m_opened)
++    curl_multi_remove_handle(m_multi, m_easy);
++  if (m_multi)
++    curl_multi_cleanup(m_multi);
++  if (m_easy)
++    curl_easy_cleanup(m_easy);
++  curl_slist_free_all(m_requestHeaders);
++}
++
++void LoopbackTransfer::AddHeader(std::string_view name, std::string_view value)
++{
++  std::string header = std::string(name) + ": " + std::string(value);
++  if (auto* next = curl_slist_append(m_requestHeaders, header.c_str()))
++    m_requestHeaders = next;
++  else
++    m_failed = true;
++}
++
++int LoopbackTransfer::Open()
++{
++  if (Failed())
++    return -1;
++  m_easy = curl_easy_init();
++  m_multi = curl_multi_init();
++  if (!m_easy || !m_multi)
++    return -1;
++
++  curl_easy_setopt(m_easy, CURLOPT_URL, m_url.c_str());
++  curl_easy_setopt(m_easy, CURLOPT_HTTPHEADER, m_requestHeaders);
++  if (!m_userAgent.empty())
++    curl_easy_setopt(m_easy, CURLOPT_USERAGENT, m_userAgent.c_str());
++  curl_easy_setopt(m_easy, CURLOPT_NOPROXY, "*");
++  curl_easy_setopt(m_easy, CURLOPT_PATH_AS_IS, 1L);
++  curl_easy_setopt(m_easy, CURLOPT_ACCEPT_ENCODING, "");
++  curl_easy_setopt(m_easy, CURLOPT_NOSIGNAL, 1L);
++  curl_easy_setopt(m_easy, CURLOPT_CONNECTTIMEOUT, 20L);
++  curl_easy_setopt(m_easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
++  curl_easy_setopt(m_easy, CURLOPT_LOW_SPEED_TIME, 20L);
++  curl_easy_setopt(m_easy, CURLOPT_WRITEFUNCTION, ReceiveBody);
++  curl_easy_setopt(m_easy, CURLOPT_WRITEDATA, this);
++  curl_easy_setopt(m_easy, CURLOPT_HEADERFUNCTION, ReceiveHeader);
++  curl_easy_setopt(m_easy, CURLOPT_HEADERDATA, this);
++  if (curl_multi_add_handle(m_multi, m_easy) != CURLM_OK)
++    return -1;
++  m_opened = true;
++
++  while (!m_headersReady && !m_done && !Failed())
++    Poll();
++  return m_headersReady && !Failed() ? m_status : -1;
++}
++
++size_t LoopbackTransfer::ReceiveBody(char* data, size_t size, size_t count, void* opaque)
++{
++  auto& self = *static_cast<LoopbackTransfer*>(opaque);
++  const size_t bytes = size * count;
++  if (self.m_buffer.size() >= 32 * 1024)
++  {
++    self.m_paused = true;
++    return CURL_WRITEFUNC_PAUSE;
++  }
++  self.m_buffer.append(data, bytes);
++  return bytes;
++}
++
++size_t LoopbackTransfer::ReceiveHeader(char* data, size_t size, size_t count, void* opaque)
++{
++  auto& self = *static_cast<LoopbackTransfer*>(opaque);
++  const size_t length = size * count;
++  std::string_view line(data, length);
++  while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
++    line.remove_suffix(1);
++  if (line.substr(0, 5) == "HTTP/")
++  {
++    const auto space = line.find(' ');
++    if (space != std::string_view::npos)
++      std::from_chars(line.data() + space + 1, line.data() + line.size(), self.m_status);
++    self.m_headers.clear();
++  }
++  else if (line.empty())
++    self.m_headersReady = self.m_status >= 200;
++  else if (const auto colon = line.find(':'); colon != std::string_view::npos)
++  {
++    std::string name(line.substr(0, colon));
++    std::transform(name.begin(), name.end(), name.begin(),
++                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    line.remove_prefix(colon + 1);
++    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
++      line.remove_prefix(1);
++    self.m_headers.emplace(std::move(name), line);
++  }
++  return length;
++}
++
++void LoopbackTransfer::Poll()
++{
++  int active;
++  if (curl_multi_perform(m_multi, &active) != CURLM_OK)
++    m_failed = true;
++  else if (!active)
++  {
++    int remaining;
++    const CURLMsg* message = curl_multi_info_read(m_multi, &remaining);
++    m_done = true;
++    m_failed = !message || message->msg != CURLMSG_DONE || message->data.result != CURLE_OK;
++  }
++  else if (m_offset == m_buffer.size() && curl_multi_poll(m_multi, nullptr, 0, 25, nullptr) != CURLM_OK)
++    m_failed = true;
++}
++
++size_t LoopbackTransfer::Read(void* buffer, size_t size)
++{
++  if (Failed())
++    return 0;
++  if (m_offset == m_buffer.size())
++  {
++    m_buffer.clear();
++    m_offset = 0;
++    if (m_paused)
++    {
++      m_paused = false;
++      m_failed = curl_easy_pause(m_easy, CURLPAUSE_CONT) != CURLE_OK;
++    }
++    while (m_buffer.empty() && !m_done && !Failed())
++      Poll();
++  }
++  if (Failed())
++    return 0;
++
++  const size_t bytes = std::min(size, m_buffer.size() - m_offset);
++  std::memcpy(buffer, m_buffer.data() + m_offset, bytes);
++  m_offset += bytes;
++  return bytes;
++}
++
++bool LoopbackTransfer::IsEOF() const
++{
++  return m_done && m_offset == m_buffer.size() && !Failed();
++}
++
++double LoopbackTransfer::Speed() const
++{
++  curl_off_t speed = 0;
++  curl_easy_getinfo(m_easy, CURLINFO_SPEED_DOWNLOAD_T, &speed);
++  return static_cast<double>(speed);
++}
+diff --git a/src/utils/LoopbackTransfer.h b/src/utils/LoopbackTransfer.h
+new file mode 100644
+index 0000000..f26f8f1
+--- /dev/null
++++ b/src/utils/LoopbackTransfer.h
+@@ -0,0 +1,58 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <curl/curl.h>
++
++#include <atomic>
++#include <map>
++#include <string>
++#include <string_view>
++
++namespace UTILS::CURL
++{
++// Kodi's VFS curl handle cannot be interrupted by an add-on. Use this
++// transport for cancellable HTTP GETs to a local DASH relay.
++class LoopbackTransfer
++{
++public:
++  static bool Supports(std::string_view url);
++  LoopbackTransfer(std::string_view url, const std::atomic<bool>& stopping, std::string userAgent = {});
++  ~LoopbackTransfer();
++
++  LoopbackTransfer(const LoopbackTransfer&) = delete;
++  LoopbackTransfer& operator=(const LoopbackTransfer&) = delete;
++
++  void AddHeader(std::string_view name, std::string_view value);
++  int Open();
++  size_t Read(void* buffer, size_t size);
++  bool IsEOF() const;
++  bool Failed() const { return m_failed || m_stopping.load(); }
++  double Speed() const;
++  std::string_view Url() const { return m_url; }
++  const auto& Headers() const { return m_headers; }
++
++private:
++  static size_t ReceiveBody(char* data, size_t size, size_t count, void* opaque);
++  static size_t ReceiveHeader(char* data, size_t size, size_t count, void* opaque);
++  void Poll();
++
++  const std::atomic<bool>& m_stopping;
++  std::string m_url;
++  std::string m_userAgent;
++  ::CURL* m_easy{nullptr};
++  CURLM* m_multi{nullptr};
++  struct curl_slist* m_requestHeaders{nullptr};
++  std::multimap<std::string, std::string> m_headers;
++  std::string m_buffer;
++  size_t m_offset{0};
++  int m_status{0};
++  bool m_opened{false};
++  bool m_headersReady{false};
++  bool m_done{false};
++  bool m_failed{false};
++  bool m_paused{false};
++};
++} // namespace UTILS::CURL

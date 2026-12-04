@@ -4,7 +4,7 @@
 PKG_NAME="inputstream.adaptive"
 PKG_VERSION="21.5.26-Omega"
 PKG_SHA256="c6fca33834d6bbba70766a0a1795cf75a6e6e3a1836e67a0bbae721df3de617e"
-PKG_REV="2"
+PKG_REV="3"
 PKG_ARCH="any"
 PKG_LICENSE="GPL"
 PKG_SITE="https://github.com/xbmc/inputstream.adaptive"
