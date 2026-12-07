@@ -1,0 +1,406 @@
+diff --git a/src/Session.cpp b/src/Session.cpp
+index 90d0581..3212a2e 100644
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -162,6 +162,13 @@ bool CSession::Initialize()
+   std::map<std::string, std::string> manifestHeaders = kodiProps.GetManifestHeaders();
+   bool isSessionOpened{false};
+
++  m_reprChooser->ConfigureBroker(m_manifestUrl, &m_playbackStopping);
++  if (!m_reprChooser->WaitForBrokerAdmission())
++  {
++    LOG::Log(LOGERROR, "Bandwidth broker: no usable playback allocation before admission deadline");
++    return false;
++  }
++
+   // Preinitialize the DRM, if pre-initialisation data are provided
+   if (!kodiProps.GetDrmPreInitData().empty())
+   {
+@@ -204,7 +211,7 @@ bool CSession::Initialize()
+   URL::AppendParameters(manifestUrl, kodiProps.GetManifestParams());
+
+   CURL::HTTPResponse manifestResp;
+-  if (!CURL::DownloadFile(manifestUrl, manifestHeaders, {"etag", "last-modified"}, manifestResp))
++  if (!CURL::DownloadFile(manifestUrl, manifestHeaders, {"etag", "last-modified"}, manifestResp, &m_playbackStopping))
+     return false;
+
+   // The download speed with small file sizes is not accurate, we should download at least 512Kb
+@@ -231,8 +238,12 @@ bool CSession::Initialize()
+     return false;
+   }
+
+-  m_reprChooser->ConfigureBroker(m_manifestUrl);
+   m_adaptiveTree->PostOpen();
++  auto* brokerPeriod = m_adaptiveTree->m_currentPeriod;
++  if (!brokerPeriod && !m_adaptiveTree->m_periods.empty())
++    brokerPeriod = m_adaptiveTree->m_periods.front().get();
++  if (!m_reprChooser->ConfirmBrokerManifest(brokerPeriod))
++    return false;
+   m_reprChooser->PostInit();
+
+   CSrvBroker::GetInstance()->InitStage2(m_adaptiveTree);
+diff --git a/src/common/BrokerBandwidth.cpp b/src/common/BrokerBandwidth.cpp
+index 61c7284..be17b85 100644
+--- a/src/common/BrokerBandwidth.cpp
++++ b/src/common/BrokerBandwidth.cpp
+@@ -38,9 +38,10 @@ size_t ReadReply(char* data, size_t size, size_t count, void* opaque)
+   return bytes;
+ }
+
+-std::optional<uint32_t> SendRequest(const std::string& url,
++std::optional<CHOOSER::BudgetReply> SendRequest(const std::string& url,
+                                     std::initializer_list<std::string> requestHeaders,
+-                                    const std::atomic<bool>& stopping)
++                                    const std::atomic<bool>& stopping,
++                                    const std::atomic<bool>* playbackStop = nullptr)
+ {
+   std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+   if (!curl)
+@@ -74,7 +75,7 @@ std::optional<uint32_t> SendRequest(const std::string& url,
+     return std::nullopt;
+   bool complete = false;
+   int running;
+-  while (!stopping.load() && curl_multi_perform(multi.get(), &running) == CURLM_OK)
++  while (!stopping.load() && !(playbackStop && playbackStop->load()) && curl_multi_perform(multi.get(), &running) == CURLM_OK)
+   {
+     if (!running)
+     {
+@@ -93,12 +94,30 @@ std::optional<uint32_t> SendRequest(const std::string& url,
+   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+   if (status != 200 || reply.size() < 2 || reply.back() != '\n')
+     return std::nullopt;
+-  uint32_t limit = 0;
++  using CHOOSER::AdmissionState;
++  AdmissionState state = AdmissionState::Admitted; // Protocol 1 compatibility.
++  const char* begin = reply.data();
+   const char* end = reply.data() + reply.size() - 1;
+-  const auto result = std::from_chars(reply.data(), end, limit);
++  const auto space = reply.find(' ');
++  if (space != std::string::npos)
++  {
++    const auto name = reply.substr(0, space);
++    if (name == "discover") state = AdmissionState::Discovering;
++    else if (name == "waiting") state = AdmissionState::Waiting;
++    else if (name == "rejected") state = AdmissionState::Rejected;
++    else if (name == "revoked") state = AdmissionState::Revoked;
++    else if (name != "admitted") return std::nullopt;
++    begin += space + 1;
++  }
++  uint32_t limit = 0;
++  const auto result = std::from_chars(begin, end, limit);
+   if (result.ec != std::errc() || result.ptr != end)
+     return std::nullopt;
+-  return limit;
++  if (space != std::string::npos &&
++      (((state == AdmissionState::Admitted || state == AdmissionState::Discovering) && limit == 0) ||
++       (state != AdmissionState::Admitted && state != AdmissionState::Discovering && limit != 0)))
++    return std::nullopt;
++  return CHOOSER::BudgetReply{state, limit};
+ }
+
+ struct ReleasedLease
+@@ -163,8 +182,10 @@ private:
+
+ namespace CHOOSER
+ {
+-BrokerBandwidth::BrokerBandwidth(std::string endpoint, std::string token)
+-  : m_endpoint(std::move(endpoint)), m_token(std::move(token)), m_session(NewSessionId())
++BrokerBandwidth::BrokerBandwidth(std::string endpoint, std::string token,
++                                 std::atomic<bool>* playbackStop, std::function<void()> refused)
++  : m_endpoint(std::move(endpoint)), m_token(std::move(token)), m_session(NewSessionId()),
++    m_playbackStop(playbackStop), m_refused(std::move(refused))
+ {
+   while (!m_endpoint.empty() && m_endpoint.back() == '/')
+     m_endpoint.pop_back();
+@@ -183,8 +204,7 @@ BrokerBandwidth::BrokerBandwidth(std::string endpoint, std::string token)
+       m_endpoint.find('/', authorityStart + 3) != std::string::npos)
+     return;
+
+-  if (auto limit = Request())
+-    m_limit.store(*limit);
++  Refresh();
+   m_thread = std::thread([this] { Renew(); });
+ }
+
+@@ -215,24 +235,101 @@ void BrokerBandwidth::Report(uint32_t videoBps, uint32_t lowestVideoBps)
+   m_lowestVideoBps.store(lowestVideoBps);
+ }
+
++void BrokerBandwidth::Apply(const BudgetReply& reply)
++{
++  m_limit.store(reply.limit);
++  const auto before = m_state.exchange(reply.state);
++  if (reply.state == AdmissionState::Rejected || reply.state == AdmissionState::Revoked ||
++      (before == AdmissionState::Admitted && (reply.state == AdmissionState::Waiting || reply.state == AdmissionState::Discovering)))
++  {
++    Refuse();
++  }
++  m_wakeup.notify_all();
++}
++
++void BrokerBandwidth::Refuse()
++{
++  // A deliberate Stop already set the flag: do not display a capacity error.
++  if (m_playbackStop && m_playbackStop->exchange(true)) return;
++  if (m_refused) m_refused();
++}
++
++bool BrokerBandwidth::WaitUntilAdmitted(std::chrono::milliseconds timeout, bool allowDiscovery)
++{
++  const auto deadline = std::chrono::steady_clock::now() + timeout;
++  std::unique_lock<std::mutex> lock(m_mutex);
++  while ((m_state.load() == AdmissionState::Waiting ||
++          (!allowDiscovery && m_state.load() == AdmissionState::Discovering)) && !m_stopping.load() &&
++         !(m_playbackStop && m_playbackStop->load()) && std::chrono::steady_clock::now() < deadline)
++    m_wakeup.wait_for(lock, std::chrono::milliseconds(25));
++  const bool admitted = (m_state.load() == AdmissionState::Admitted ||
++                         (allowDiscovery && m_state.load() == AdmissionState::Discovering)) &&
++                        !m_stopping.load() && !(m_playbackStop && m_playbackStop->load());
++  if (!admitted) Refuse();
++  return admitted;
++}
++
++bool BrokerBandwidth::Refresh()
++{
++  std::lock_guard<std::mutex> lock(m_refreshMutex);
++  if (auto reply = Request())
++  {
++    Apply(*reply);
++    return true;
++  }
++  return false;
++}
++
++bool BrokerBandwidth::ConfirmMinimum(uint32_t lowestVideoBps)
++{
++  m_lowestVideoBps.store(lowestVideoBps);
++  // Parsing the mandatory manifest populates this value without an extra RPC
++  // when the admitted allocation already suffices.
++  if (m_state.load() == AdmissionState::Admitted &&
++      (!lowestVideoBps || !m_limit.load() || uint64_t(lowestVideoBps)*10 <= uint64_t(m_limit.load())*9))
++    return true;
++  if (!lowestVideoBps)
++  {
++    Refuse();
++    return false;
++  }
++  Refresh();
++  if (!WaitUntilAdmitted()) return false;
++  if (m_limit.load() && uint64_t(lowestVideoBps)*10 > uint64_t(m_limit.load())*9)
++  {
++    Refuse();
++    return false;
++  }
++  return true;
++}
++
+ void BrokerBandwidth::Renew()
+ {
++  auto lastReply = std::chrono::steady_clock::now();
+   std::unique_lock<std::mutex> lock(m_mutex);
+-  while (!m_wakeup.wait_for(lock, std::chrono::seconds(2), [this] { return m_stopping.load(); }))
++  while (!m_wakeup.wait_for(lock, std::chrono::seconds(1), [this] { return m_stopping.load(); }))
+   {
+     lock.unlock();
+-    if (auto limit = Request())
+-      m_limit.store(*limit);
++    if (m_playbackStop && m_playbackStop->load()) break;
++    if (Refresh())
++    {
++      lastReply = std::chrono::steady_clock::now();
++    }
++    else if (std::chrono::steady_clock::now() - lastReply > std::chrono::seconds(6))
++    {
++      Apply({AdmissionState::Revoked, 0});
++      break;
++    }
+     lock.lock();
+   }
+ }
+
+-std::optional<uint32_t> BrokerBandwidth::Request()
++std::optional<BudgetReply> BrokerBandwidth::Request()
+ {
+   return SendRequest(m_endpoint + "/isa/v1/lease",
+-                     {"X-Broker-Control: " + m_token, "X-Broker-Session: " + m_session,
++                     {"X-Broker-Control: " + m_token, "X-Broker-Session: " + m_session, "X-Broker-Protocol: 3",
+                       "X-Broker-Video-Bps: " + std::to_string(m_videoBps.load()),
+                       "X-Broker-Lowest-Video-Bps: " + std::to_string(m_lowestVideoBps.load())},
+-                     m_stopping);
++                     m_stopping, m_playbackStop);
+ }
+ } // namespace CHOOSER
+diff --git a/src/common/BrokerBandwidth.h b/src/common/BrokerBandwidth.h
+index 92cd02b..c037f6a 100644
+--- a/src/common/BrokerBandwidth.h
++++ b/src/common/BrokerBandwidth.h
+@@ -4,7 +4,10 @@
+ #pragma once
+
+ #include <atomic>
++#include <chrono>
++#include <memory>
+ #include <condition_variable>
++#include <functional>
+ #include <cstdint>
+ #include <mutex>
+ #include <optional>
+@@ -13,25 +16,39 @@
+
+ namespace CHOOSER
+ {
++enum class AdmissionState { Waiting, Discovering, Admitted, Rejected, Revoked };
++struct BudgetReply { AdmissionState state; uint32_t limit; };
++
+ class BrokerBandwidth
+ {
+ public:
+-  BrokerBandwidth(std::string endpoint, std::string token);
++  BrokerBandwidth(std::string endpoint, std::string token,
++                  std::atomic<bool>* playbackStop = nullptr, std::function<void()> refused = {});
+   ~BrokerBandwidth();
+
+   uint32_t Limit() const { return m_limit.load(); }
+   void Report(uint32_t videoBps, uint32_t lowestVideoBps);
++  bool WaitUntilAdmitted(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000), bool allowDiscovery = false);
++  bool ConfirmMinimum(uint32_t lowestVideoBps);
++  bool IsDiscovering() const { return m_state.load() == AdmissionState::Discovering; }
+
+ private:
+-  std::optional<uint32_t> Request();
++  std::optional<BudgetReply> Request();
++  void Apply(const BudgetReply& reply);
++  void Refuse();
++  bool Refresh();
+   void Renew();
+
+   std::string m_endpoint;
+   std::string m_token;
+   std::string m_session;
+   std::atomic<uint32_t> m_limit{0};
++  std::atomic<AdmissionState> m_state{AdmissionState::Waiting};
++  std::atomic<bool>* m_playbackStop{nullptr};
++  std::function<void()> m_refused;
+   std::atomic<uint32_t> m_videoBps{0};
+   std::atomic<uint32_t> m_lowestVideoBps{0};
++  std::mutex m_refreshMutex;
+   std::mutex m_mutex;
+   std::condition_variable m_wakeup;
+   std::atomic<bool> m_stopping{false};
+diff --git a/src/common/Chooser.h b/src/common/Chooser.h
+index a403fd5..cbd9ff5 100644
+--- a/src/common/Chooser.h
++++ b/src/common/Chooser.h
+@@ -9,6 +9,8 @@
+ #pragma once
+
+ #include <string_view>
++#include <atomic>
++#include <memory>
+
+ #ifdef INPUTSTREAM_TEST_BUILD
+ #include "test/KodiStubs.h"
+@@ -20,6 +22,7 @@
+ namespace PLAYLIST
+ {
+ class CRepresentation;
++class CPeriod;
+ class CAdaptationSet;
+ }
+
+@@ -79,7 +82,9 @@ public:
+    */
+   virtual void SetDownloadSpeed(const double speed) {}
+
+-  virtual void ConfigureBroker(const std::string& manifestUrl) {}
++  virtual void ConfigureBroker(const std::string& manifestUrl, std::atomic<bool>* playbackStop) {}
++  virtual bool WaitForBrokerAdmission() { return true; }
++  virtual bool ConfirmBrokerManifest(PLAYLIST::CPeriod* period) { return true; }
+   virtual bool HasBrokerLimit() const { return false; }
+
+   /*!
+diff --git a/src/common/ChooserDefault.cpp b/src/common/ChooserDefault.cpp
+index eb1ec28..1c3c8f9 100644
+--- a/src/common/ChooserDefault.cpp
++++ b/src/common/ChooserDefault.cpp
+@@ -7,12 +7,16 @@
+  */
+
+ #include "ChooserDefault.h"
++#ifndef INPUTSTREAM_TEST_BUILD
++#include <kodi/General.h>
++#endif
+
+ #include "AdaptationSet.h"
+ #include "CompKodiProps.h"
+ #include "CompSettings.h"
+ #include "ReprSelector.h"
+ #include "Representation.h"
++#include "Period.h"
+ #include "SrvBroker.h"
+ #include "utils/log.h"
+
+@@ -83,14 +87,37 @@ void CRepresentationChooserDefault::Initialize(const ADP::KODI_PROPS::ChooserPro
+            m_ignoreScreenResChange);
+ }
+
+-void CRepresentationChooserDefault::ConfigureBroker(const std::string& manifestUrl)
++void CRepresentationChooserDefault::ConfigureBroker(const std::string& manifestUrl, std::atomic<bool>* playbackStop)
+ {
+   const auto& settings = CSrvBroker::GetSettings();
+   const auto endpoint = settings.GetBrokerEndpoint();
+   const auto token = settings.GetBrokerToken();
+   const auto prefix = settings.GetBrokerManifestPrefix();
+   if (!endpoint.empty() && !token.empty() && manifestUrl.compare(0, prefix.size(), prefix) == 0)
+-    m_brokerBandwidth = std::make_unique<BrokerBandwidth>(endpoint, token);
++    m_brokerBandwidth = std::make_unique<BrokerBandwidth>(endpoint, token, playbackStop, [] {
++      LOG::Log(LOGERROR, "Bandwidth broker: playback allocation unavailable or control connection lost");
++#ifndef INPUTSTREAM_TEST_BUILD
++      kodi::QueueNotification(QUEUE_ERROR, "Bandwidth broker", "Playback allocation unavailable or broker unreachable.");
++#endif
++    });
++}
++
++bool CRepresentationChooserDefault::WaitForBrokerAdmission()
++{
++  return !m_brokerBandwidth || m_brokerBandwidth->WaitUntilAdmitted(std::chrono::milliseconds(5000), true);
++}
++
++bool CRepresentationChooserDefault::ConfirmBrokerManifest(PLAYLIST::CPeriod* period)
++{
++  if (!m_brokerBandwidth) return true;
++  uint32_t minimum = 0;
++  if (period)
++    for (const auto& adp : period->GetAdaptationSets())
++      if (adp->GetStreamType() == StreamType::VIDEO)
++        for (const auto& rep : adp->GetRepresentations())
++          if (rep->GetBandwidth() && (!minimum || rep->GetBandwidth() < minimum))
++            minimum = rep->GetBandwidth();
++  return m_brokerBandwidth->ConfirmMinimum(minimum);
+ }
+
+ bool CRepresentationChooserDefault::HasBrokerLimit() const
+@@ -271,6 +298,8 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
+     {
+       const auto* lowest = selector.Lowest(adp);
+       m_brokerBandwidth->Report(nextRep->GetBandwidth(), lowest ? lowest->GetBandwidth() : 0);
++      if (lowest && !m_brokerBandwidth->ConfirmMinimum(lowest->GetBandwidth()))
++        return nullptr;
+     }
+   }
+
+diff --git a/src/common/ChooserDefault.h b/src/common/ChooserDefault.h
+index d0fb1b3..0aa8650 100644
+--- a/src/common/ChooserDefault.h
++++ b/src/common/ChooserDefault.h
+@@ -35,7 +35,9 @@ public:
+   virtual void PostInit() override;
+
+   void SetDownloadSpeed(const double speed) override;
+-  void ConfigureBroker(const std::string& manifestUrl) override;
++  void ConfigureBroker(const std::string& manifestUrl, std::atomic<bool>* playbackStop) override;
++  bool WaitForBrokerAdmission() override;
++  bool ConfirmBrokerManifest(PLAYLIST::CPeriod* period) override;
+   bool HasBrokerLimit() const override;
+
+   PLAYLIST::CRepresentation* GetNextRepresentation(PLAYLIST::CAdaptationSet* adp,
