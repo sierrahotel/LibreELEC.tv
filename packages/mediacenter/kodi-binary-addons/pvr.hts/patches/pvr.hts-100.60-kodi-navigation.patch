@@ -73,7 +73,7 @@ index f511615..39146bf 100644
  msgctxt "#30510"
  msgid "Recordings"
 diff --git a/src/Tvheadend.cpp b/src/Tvheadend.cpp
-index 2d10053..f583677 100644
+index 2d10053..31d3203 100644
 --- a/src/Tvheadend.cpp
 +++ b/src/Tvheadend.cpp
 @@ -7,6 +7,10 @@
@@ -249,7 +249,7 @@ index 2d10053..f583677 100644
    TriggerChannelUpdate();
  }
  
-@@ -2887,191 +2876,487 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
+@@ -2887,191 +2876,497 @@ uint32_t CTvheadend::GetNextUnnumberedChannelNumber()
    return number++;
  }
  
@@ -305,8 +305,10 @@ index 2d10053..f583677 100644
 +  if (!poolLock || m_suspended)
 +    return;
 +  const auto now = NavigationClock::now();
-+  if (hint.active != m_hint.active || hint.order != m_hint.order ||
-+      hint.predictions != m_hint.predictions || hint.direction != m_hint.direction)
++  const auto previousPredictions = m_hint.predictions;
++  const bool navigationChanged = hint.active != m_hint.active || hint.order != m_hint.order ||
++                                 hint.predictions != m_hint.predictions || hint.direction != m_hint.direction;
++  if (navigationChanged)
 +  {
 +    m_retryAfter.clear();
 +    m_predictionBackoff.clear();
@@ -387,6 +389,14 @@ index 2d10053..f583677 100644
 -    m_playingLiveStream = oldest->Open(chn.GetUniqueId(), SUBSCRIPTION_WEIGHT_SERVERCONF);
 -    m_dmx_active = oldest;
 -    return m_playingLiveStream;
++    // A prediction kept across a navigation change gets a fresh unused-stream
++    // period. Renew before expiry even if Kodi's cursor leads the HTSP handoff.
++    // Heartbeats and unrelated retained/previous channels keep their original age.
++    if (navigationChanged && !slot.previous &&
++        std::find(previousPredictions.begin(), previousPredictions.end(), slot.channel) != previousPredictions.end() &&
++        std::find(hint.predictions.begin(), hint.predictions.end(), slot.channel) != hint.predictions.end())
++      slot.released = now;
++
 +    const bool reserved = (!localPlayback && slot.channel == hint.Playing()) ||
 +                          std::find(required.begin(), required.end(), slot.channel) != required.end();
 +    if (slot.reserved != reserved)
