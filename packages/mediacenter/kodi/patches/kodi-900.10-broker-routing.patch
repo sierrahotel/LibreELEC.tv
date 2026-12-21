@@ -1,0 +1,282 @@
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index 62a7890..6c425ed 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -1608,13 +1608,17 @@ void CFileItem::FillInMimeType(bool lookup /*= true*/)
+       if (!lookup)
+         return;
+ 
+-      CCurlFile::GetMimeType(GetDynURL(), m_mimetype);
++      CURL url(GetDynURL());
++      const auto route = GetProperty("broker.routing.proxy").asString();
++      if (!route.empty())
++        url.SetProtocolOption("broker-routing", route);
++      CCurlFile::GetMimeType(url, m_mimetype);
+ 
+       // try to get mime-type again but with an NSPlayer User-Agent
+       // in order for server to provide correct mime-type.  Allows us
+       // to properly detect an MMS stream
+       if (StringUtils::StartsWithNoCase(m_mimetype, "video/x-ms-"))
+-        CCurlFile::GetMimeType(GetDynURL(), m_mimetype, "NSPlayer/11.00.6001.7000");
++        CCurlFile::GetMimeType(url, m_mimetype, "NSPlayer/11.00.6001.7000");
+ 
+       // make sure there are no options set in mime-type
+       // mime-type can look like "video/x-ms-asf ; charset=utf8"
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 1aebc3d..8d78215 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -896,7 +896,13 @@ AVDictionary* CDVDDemuxFFmpeg::GetFFMpegOptionsFromInput()
+   if (input)
+   {
+     const std::string host = input->GetProxyHost();
+-    if (!host.empty() && input->GetProxyType() == "http")
++    const auto route = m_pInput->GetProperty("broker.routing.proxy").asString();
++    if (!route.empty() && (url.IsProtocol("http") || url.IsProtocol("https")))
++    {
++      const char* proxy = route == "direct" || url.IsLocalHost() ? "" : route.c_str();
++      av_dict_set(&options, "http_proxy", proxy, 0);
++    }
++    else if (!host.empty() && input->GetProxyType() == "http")
+     {
+       std::ostringstream urlStream;
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+index e25e35d..eb9eb83 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+@@ -141,11 +141,15 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
+     if (finalFileitem.ContentLookup())
+     {
+       CURL origUrl(finalFileitem.GetDynURL());
++      CURL requestUrl(origUrl);
++      const auto route = finalFileitem.GetProperty("broker.routing.proxy").asString();
++      if (!route.empty())
++        requestUrl.SetProtocolOption("broker-routing", route);
+       XFILE::CCurlFile curlFile;
+       // try opening the url to resolve all redirects if any
+       try
+       {
+-        if (curlFile.Open(finalFileitem.GetDynURL()))
++        if (curlFile.Open(requestUrl))
+         {
+           CURL finalUrl(curlFile.GetURL());
+           finalUrl.SetProtocolOptions(origUrl.GetProtocolOptions());
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+index d833c8c..6aa6508 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDInputStreamFile.h"
+ 
++#include "URL.h"
+ #include "filesystem/File.h"
+ #include "filesystem/IFile.h"
+ #include "utils/URIUtils.h"
+@@ -59,7 +60,11 @@ bool CDVDInputStreamFile::Open()
+     flags |= READ_MULTI_STREAM;
+ 
+   // open file in binary mode
+-  if (!m_pFile->Open(m_item.GetDynPath(), flags))
++  CURL url(m_item.GetDynURL());
++  const auto route = m_item.GetProperty("broker.routing.proxy").asString();
++  if (!route.empty() && (url.IsProtocol("http") || url.IsProtocol("https")))
++    url.SetProtocolOption("broker-routing", route);
++  if (!m_pFile->Open(url, flags))
+   {
+     delete m_pFile;
+     m_pFile = NULL;
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index ec78006..095bfcd 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -624,7 +624,13 @@ void CCurlFile::SetCommonOptions(CReadState* state, bool failOnError /* = true *
+   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlDisableIPV6)
+     g_curlInterface.easy_setopt(h, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+ 
+-  if (!m_proxyhost.empty())
++  if (!m_brokerRoute.empty())
++  {
++    const char* proxy = m_brokerRoute == "direct" ? "" : m_brokerRoute.c_str();
++    g_curlInterface.easy_setopt(h, CURLOPT_PROXY, proxy);
++    g_curlInterface.easy_setopt(h, CURLOPT_NOPROXY, "localhost,127.0.0.0/8,::1");
++  }
++  else if (!m_proxyhost.empty())
+   {
+     g_curlInterface.easy_setopt(h, CURLOPT_PROXYTYPE, proxyType2CUrlProxyType[m_proxytype]);
+ 
+@@ -734,6 +740,7 @@ void CCurlFile::SetCorrectHeaders(CReadState* state)
+ 
+ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+ {
++  m_brokerRoute.clear();
+   std::string strProtocol = url2.GetTranslatedProtocol();
+   url2.SetProtocol(strProtocol);
+ 
+@@ -834,11 +841,12 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+   else if(url2.IsProtocol("http") ||
+     url2.IsProtocol("https"))
+   {
++    m_brokerRoute = url2.GetProtocolOption("broker-routing");
+     std::shared_ptr<CSettings> s = CServiceBroker::GetSettingsComponent()->GetSettings();
+     if (!s)
+       return;
+ 
+-    if (!url2.IsLocalHost() &&
++    if (m_brokerRoute.empty() && !url2.IsLocalHost() &&
+       m_proxyhost.empty() &&
+       s->GetBool(CSettings::SETTING_NETWORK_USEHTTPPROXY) &&
+       !s->GetString(CSettings::SETTING_NETWORK_HTTPPROXYSERVER).empty() &&
+@@ -869,6 +877,8 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+         StringUtils::ToLower(name);
+         const std::string& value = it.second;
+ 
++        if (name == "broker-routing")
++          continue;
+         if (name == "auth")
+         {
+           m_httpauth = value;
+diff --git a/xbmc/filesystem/CurlFile.h b/xbmc/filesystem/CurlFile.h
+index 88f2923..16ed449 100644
+--- a/xbmc/filesystem/CurlFile.h
++++ b/xbmc/filesystem/CurlFile.h
+@@ -156,6 +156,7 @@ namespace XFILE
+       std::string m_userAgent;
+       ProxyType m_proxytype = PROXY_HTTP;
+       std::string m_proxyhost;
++      std::string m_brokerRoute;
+       uint16_t m_proxyport = 3128;
+       std::string m_proxyuser;
+       std::string m_proxypassword;
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+index a3ea29c..b989e5f 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+@@ -190,13 +190,14 @@ int CScriptInvocationManager::GetReusablePluginHandle(const std::string& script)
+   return -1;
+ }
+ 
+-LanguageInvokerPtr CScriptInvocationManager::GetLanguageInvoker(const std::string& script)
++LanguageInvokerPtr CScriptInvocationManager::GetLanguageInvoker(const std::string& script,
++                                                                   bool allowReuse)
+ {
+   std::unique_lock<CCriticalSection> lock(m_critSection);
+ 
+   if (m_lastInvokerThread)
+   {
+-    if (m_lastInvokerThread->Reuseable(script))
++    if (allowReuse && m_lastInvokerThread->Reuseable(script))
+     {
+       CLog::Log(LOGDEBUG, "{} - Reusing LanguageInvokerThread {} for script {}", __FUNCTION__,
+                 m_lastInvokerThread->GetId(), script);
+@@ -233,7 +234,7 @@ int CScriptInvocationManager::ExecuteAsync(
+     return -1;
+   }
+ 
+-  LanguageInvokerPtr invoker = GetLanguageInvoker(script);
++  LanguageInvokerPtr invoker = GetLanguageInvoker(script, reuseable);
+   return ExecuteAsync(script, invoker, addon, arguments, reuseable, pluginHandle);
+ }
+ 
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
+index 6e409b8..20ff8e2 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.h
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
+@@ -32,7 +32,7 @@ public:
+   void RegisterLanguageInvocationHandler(ILanguageInvocationHandler *invocationHandler, const std::set<std::string> &extensions);
+   void UnregisterLanguageInvocationHandler(ILanguageInvocationHandler *invocationHandler);
+   bool HasLanguageInvoker(const std::string &script) const;
+-  LanguageInvokerPtr GetLanguageInvoker(const std::string& script);
++  LanguageInvokerPtr GetLanguageInvoker(const std::string& script, bool allowReuse = true);
+ 
+   /*!
+   * \brief Returns addon_handle if last reusable invoker is ready to use.
+diff --git a/xbmc/interfaces/generic/ScriptRunner.cpp b/xbmc/interfaces/generic/ScriptRunner.cpp
+index b88dbac..32c9b82 100644
+--- a/xbmc/interfaces/generic/ScriptRunner.cpp
++++ b/xbmc/interfaces/generic/ScriptRunner.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "addons/AddonManager.h"
++#include "addons/addoninfo/AddonType.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogProgress.h"
+ #include "guilib/GUIComponent.h"
+@@ -81,6 +83,18 @@ int CScriptRunner::ExecuteScript(const ADDON::AddonPtr& addon,
+   if (reuseLanguageInvokerIt != addon->ExtraInfo().end())
+     reuseLanguageInvoker = reuseLanguageInvokerIt->second == "true";
+ 
++  // Managed video invocations keep their Python transport hooks in a fresh interpreter.
++  ADDON::AddonPtr routing;
++  bool managed = false;
++  if (url.IsProtocol("plugin") && addon->HasType(ADDON::AddonType::VIDEO) &&
++      CServiceBroker::GetAddonMgr().GetAddon("script.broker.routing", routing,
++                                           ADDON::OnlyEnabled::CHOICE_YES) &&
++      routing->GetSettingBool("enabled", managed) && managed)
++  {
++    argv.emplace_back("broker-routing");
++    reuseLanguageInvoker = false;
++  }
++
+   // run the script
+   CLog::Log(LOGDEBUG, "CScriptRunner: running add-on script {:s}('{:s}', '{:s}', '{:s}')",
+             addon->Name(), argv[0], argv[1], argv[2]);
+diff --git a/xbmc/interfaces/python/PythonInvoker.cpp b/xbmc/interfaces/python/PythonInvoker.cpp
+index 87bc2a4..e31923b 100644
+--- a/xbmc/interfaces/python/PythonInvoker.cpp
++++ b/xbmc/interfaces/python/PythonInvoker.cpp
+@@ -257,6 +257,11 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
+     // swap in my thread m_threadState
+     PyThreadState_Swap(m_threadState);
+ 
++  const bool brokerRouting = GetAddon() && GetAddon()->HasType(ADDON::AddonType::VIDEO) &&
++                             arguments.size() == 5 && arguments.back() == L"broker-routing";
++  if (brokerRouting)
++    arguments.pop_back();
++
+   PyObject* sysArgv = PyList_New(0);
+ 
+   if (arguments.empty())
+@@ -314,7 +319,38 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
+         setState(InvokerStateRunning);
+         XBMCAddon::Python::PyContext
+             pycontext; // this is a guard class that marks this callstack as being in a python context
+-        executeScript(fp, realFilename, moduleDict);
++        if (brokerRouting)
++        {
++          // The install path belongs to the settings add-on, not the invoked add-on.
++          constexpr const char* bootstrap = R"PY(
++import importlib.util
++import os
++import sys
++import xbmcaddon
++import xbmcvfs
++path = xbmcvfs.translatePath(xbmcaddon.Addon("script.broker.routing").getAddonInfo("path"))
++spec = importlib.util.spec_from_file_location(
++    "broker_routing", os.path.join(path, "resources", "lib", "__init__.py"))
++module = importlib.util.module_from_spec(spec)
++sys.modules[spec.name] = module
++spec.loader.exec_module(module)
++module.install(addon_id, sys.argv)
++)PY";
++          PyObject* scope = PyDict_New();
++          PyObject* addonId = PyUnicode_FromString(GetAddon()->ID().c_str());
++          if (scope && addonId && PyDict_SetItemString(scope, "addon_id", addonId) == 0)
++          {
++            PyObject* result = PyRun_String(bootstrap, Py_file_input, scope, scope);
++            Py_XDECREF(result);
++          }
++          Py_XDECREF(addonId);
++          Py_XDECREF(scope);
++        }
++
++        if (PyErr_Occurred())
++          fclose(fp);
++        else
++          executeScript(fp, realFilename, moduleDict);
+       }
+       else
+         CLog::Log(LOGERROR, "CPythonInvoker({}, {}): {} not found!", GetId(), m_sourceFile,

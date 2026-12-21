@@ -1,0 +1,66 @@
+diff --git a/inputstream.adaptive/addon.xml.in b/inputstream.adaptive/addon.xml.in
+index fc249f1..be70bfe 100644
+--- a/inputstream.adaptive/addon.xml.in
++++ b/inputstream.adaptive/addon.xml.in
+@@ -10,7 +10,7 @@
+     name="adaptive"
+     extension=""
+     tags="true"
+-    listitemprops="drm_legacy|license_type|license_key|license_url|license_url_append|license_data|license_flags|manifest_type|server_certificate|manifest_update_parameter|manifest_upd_params|manifest_params|manifest_headers|stream_params|stream_headers|original_audio_language|play_timeshift_buffer|pre_init_data|stream_selection_type|chooser_bandwidth_max|chooser_resolution_max|chooser_resolution_secure_max|live_delay|internal_cookies|config|manifest_config"
++    listitemprops="broker_route|drm_legacy|license_type|license_key|license_url|license_url_append|license_data|license_flags|manifest_type|server_certificate|manifest_update_parameter|manifest_upd_params|manifest_params|manifest_headers|stream_params|stream_headers|original_audio_language|play_timeshift_buffer|pre_init_data|stream_selection_type|chooser_bandwidth_max|chooser_resolution_max|chooser_resolution_secure_max|live_delay|internal_cookies|config|manifest_config"
+     library_@PLATFORM@="@LIBRARY_FILENAME@"/>
+   <extension point="xbmc.addon.metadata">
+     <platform>@PLATFORM@</platform>
+diff --git a/src/CompKodiProps.cpp b/src/CompKodiProps.cpp
+index 0334b8b..a34ecbd 100644
+--- a/src/CompKodiProps.cpp
++++ b/src/CompKodiProps.cpp
+@@ -54,6 +54,7 @@ constexpr std::string_view PROP_PLAY_TIMESHIFT_BUFFER = "inputstream.adaptive.pl
+ constexpr std::string_view PROP_LIVE_DELAY = "inputstream.adaptive.live_delay";
+ constexpr std::string_view PROP_PRE_INIT_DATA = "inputstream.adaptive.pre_init_data";
+ 
++constexpr std::string_view PROP_BROKER_ROUTE = "inputstream.adaptive.broker_route";
+ constexpr std::string_view PROP_CONFIG = "inputstream.adaptive.config";
+ constexpr std::string_view PROP_DRM = "inputstream.adaptive.drm";
+ constexpr std::string_view PROP_DRM_LEGACY = "inputstream.adaptive.drm_legacy";
+@@ -229,6 +230,10 @@ ADP::KODI_PROPS::CCompKodiProps::CCompKodiProps(const std::map<std::string, std:
+       else
+         LOG::Log(LOGERROR, "Resolution not valid on \"%s\" property.", prop.first.c_str());
+     }
++    else if (prop.first == PROP_BROKER_ROUTE)
++    {
++      m_brokerRoute = prop.second;
++    }
+     else if (prop.first == PROP_CONFIG)
+     {
+       ParseConfig(prop.second);
+diff --git a/src/CompKodiProps.h b/src/CompKodiProps.h
+index e207cd0..69e6dac 100644
+--- a/src/CompKodiProps.h
++++ b/src/CompKodiProps.h
+@@ -139,7 +139,10 @@ public:
+ 
+   const std::map<std::string, DrmCfg>& GetDrmConfigs() const { return m_drmConfigs; }
+ 
++  const std::string& GetBrokerRoute() const { return m_brokerRoute; }
++
+ private:
++  std::string m_brokerRoute;
+   void ParseConfig(const std::string& data);
+   void ParseManifestConfig(const std::string& data);
+ 
+diff --git a/src/utils/CurlUtils.cpp b/src/utils/CurlUtils.cpp
+index 8136e27..72d8c12 100644
+--- a/src/utils/CurlUtils.cpp
++++ b/src/utils/CurlUtils.cpp
+@@ -201,6 +201,10 @@ UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping)
+ #endif
+     }
+ 
++    const auto& brokerRoute = kodiProps.GetBrokerRoute();
++    if (!brokerRoute.empty())
++      m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "broker-routing", brokerRoute.c_str());
++
+     // Default curl options
+     m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "seekable", "0");
+     m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "acceptencoding", "all"); // Accept all encodings, e.g. gzip, deflate, br

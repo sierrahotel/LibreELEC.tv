@@ -1,0 +1,265 @@
+diff --git a/resources/lib/proxy.py b/resources/lib/proxy.py
+index 9ab0cbd..dc7c9c5 100644
+--- a/resources/lib/proxy.py
++++ b/resources/lib/proxy.py
+@@ -6,6 +6,7 @@ import base64
+ import shutil
+ import binascii
+ import threading
++from collections import OrderedDict
+ 
+ from xml.dom.minidom import parseString
+ from functools import cmp_to_key
+@@ -14,7 +15,7 @@ import arrow
+ from six.moves.BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
+ from six.moves.socketserver import ThreadingMixIn
+ from six.moves.urllib.parse import urlparse, urljoin, unquote_plus, parse_qsl
+-from kodi_six import xbmc
++from kodi_six import xbmc, xbmcgui
+ from pycaption import detect_format, WebVTTWriter
+ 
+ from slyguy import gui, settings, log, _
+@@ -51,6 +52,30 @@ ATTRIBUTELISTPATTERN = re.compile(r'''((?:[^,"']|"[^"]*"|'[^']*')+)''')
+ DEFAULT_KID_PATTERN = re.compile(':default_KID="([0-9a-fA-F]{32})"')
+ 
+ DEFAULT_SESSION_NAME = 'playback'
++BROKER_SESSIONS = OrderedDict()
++BROKER_SESSIONS_LOCK = threading.Lock()
++MAX_BROKER_SESSIONS = 16
++
++
++def get_broker_session(session_id):
++    with BROKER_SESSIONS_LOCK:
++        session = BROKER_SESSIONS.get(session_id)
++        if session is None:
++            key = '_slyguy_broker_' + session_id
++            data = get_kodi_string(key)
++            if not data:
++                return None
++            session = json.loads(data)
++            if not session.get('addon_id') or not session.get('broker_route'):
++                return None
++            xbmcgui.Window(10000).clearProperty(key)
++            BROKER_SESSIONS[session_id] = session
++            if len(BROKER_SESSIONS) > MAX_BROKER_SESSIONS:
++                BROKER_SESSIONS.popitem(last=False)
++        else:
++            BROKER_SESSIONS.move_to_end(session_id)
++        return session
++
+ PROXY_GLOBAL = {
+     'last_qualities': [],
+     'sessions': {},
+@@ -183,6 +208,15 @@ class RequestHandler(BaseHTTPRequestHandler):
+         log.debug('REQUEST IN: {} ({})'.format(url, method))
+ 
+         self.proxy_path = 'http://{}/'.format(self.headers.get('Host'))
++        broker_match = re.match(r'^_broker/([0-9a-f]{32})/(.*)$', url)
++        if url.startswith('_broker/'):
++            broker_session = get_broker_session(broker_match[1]) if broker_match else None
++            if broker_session is None:
++                return None
++            self.proxy_path += '_broker/' + broker_match[1] + '/'
++            url = broker_match[2]
++        else:
++            broker_session = None
+ 
+         self._headers = {}
+         for header in self.headers:
+@@ -196,7 +230,10 @@ class RequestHandler(BaseHTTPRequestHandler):
+                 self._headers[key] = value
+ 
+         session_addonid = self._headers.pop('session_addonid', None)
+-        if session_addonid:
++        if broker_session is not None:
++            self._headers.pop('session_type', None)
++            self._session = broker_session
++        elif session_addonid:
+             session_type = self._headers.pop('session_type', DEFAULT_SESSION_NAME)
+             self._session = PROXY_GLOBAL['sessions'].get(session_type) or {}
+             if session_addonid != self._session.get('addon_id'):
+@@ -225,7 +262,8 @@ class RequestHandler(BaseHTTPRequestHandler):
+                     log.debug('Session created from proxy data')
+                     self._session.update(proxy_data)
+ 
+-        PROXY_GLOBAL['sessions'][session_type] = self._session
++        if broker_session is None:
++            PROXY_GLOBAL['sessions'][session_type] = self._session
+ 
+         # must remove content-length header as the length can change once we read it / resend it
+         length = int(self._headers.pop('content-length', 0))
+@@ -303,6 +341,9 @@ class RequestHandler(BaseHTTPRequestHandler):
+ 
+     def do_GET(self):
+         url = self._get_url('GET')
++        if url is None:
++            self.send_error(404, 'Broker playback session unavailable')
++            return
+         manifest = self._session.get('manifest')
+ 
+         response = Response()
+@@ -1461,6 +1502,7 @@ class RequestHandler(BaseHTTPRequestHandler):
+                 timeout = self._session.get('timeout'),
+                 ip_mode = self._session.get('ip_mode'),
+                 auto_close = False,
++                broker_route = self._session.get('broker_route'),
+             )
+             self._session['session'].set_dns_rewrites(self._session.get('dns_rewrites', []))
+             self._session['session'].set_proxy(self._session.get('proxy_server'))
+@@ -1536,6 +1578,9 @@ class RequestHandler(BaseHTTPRequestHandler):
+ 
+     def do_HEAD(self):
+         url = self._get_url('HEAD')
++        if url is None:
++            self.send_error(404, 'Broker playback session unavailable')
++            return
+         if url in (STOP_URL, ERROR_URL):
+             response = Response()
+             response.stream = ResponseStream(response)
+@@ -1548,6 +1593,9 @@ class RequestHandler(BaseHTTPRequestHandler):
+ 
+     def do_POST(self):
+         url = self._get_url('POST')
++        if url is None:
++            self.send_error(404, 'Broker playback session unavailable')
++            return
+ 
+         for i in range(4):
+             response = self._proxy_request('POST', url)
+diff --git a/resources/modules/slyguy/gui.py b/resources/modules/slyguy/gui.py
+index a11c79b..29487e8 100644
+--- a/resources/modules/slyguy/gui.py
++++ b/resources/modules/slyguy/gui.py
+@@ -1,6 +1,7 @@
+ import os
+ import sys
+ import json
++import uuid
+ import time
+ 
+ from six.moves.urllib_parse import urlparse
+@@ -11,7 +12,7 @@ from slyguy.constants import *
+ from slyguy.router import build_url, add_url_args
+ from slyguy.smart_urls import get_dns_rewrites
+ from slyguy.util import fix_url, set_kodi_string, hash_6, get_url_headers, get_headers_from_url, get_addon
+-from slyguy.session import Session
++from slyguy.session import Session, broker_invocation_route
+ from slyguy.dialog import * #backwards compatb
+ 
+ 
+@@ -138,7 +139,12 @@ class Item(object):
+         self._is_folder = value
+ 
+     def get_li(self, playing=False):
+-        proxy_path = settings.get('_proxy_path')
++        base_proxy_path = proxy_path = settings.get('_proxy_path')
++        broker_route = broker_invocation_route() if playing else None
++        broker_session = None
++        if broker_route and proxy_path and settings.getBool('proxy_enabled', True):
++            broker_session = uuid.uuid4().hex
++            proxy_path += '_broker/' + broker_session + '/'
+ 
+         if KODI_VERSION < 18:
+             li = xbmcgui.ListItem()
+@@ -305,6 +311,8 @@ class Item(object):
+ 
+         def get_url(url, plugin_proxy=False):
+             _url = url.lower()
++            if broker_session and _url.startswith(base_proxy_path) and not _url.startswith(proxy_path):
++                return proxy_path + url[len(base_proxy_path):]
+ 
+             if os.path.exists(xbmc.translatePath(url)):
+                 # local path that isnt a supported manifest (eg. a mp4 trailer)
+@@ -511,7 +519,11 @@ class Item(object):
+ 
+                     li.setSubtitles(list(subs))
+ 
+-                set_kodi_string('_slyguy_proxy_data', json.dumps(proxy_data))
++                if broker_session:
++                    proxy_data['broker_route'] = broker_route
++                    set_kodi_string('_slyguy_broker_' + broker_session, json.dumps(proxy_data))
++                else:
++                    set_kodi_string('_slyguy_proxy_data', json.dumps(proxy_data))
+ 
+                 if headers and '|' not in final_path:
+                     final_path = u'{}|{}'.format(final_path, headers)
+diff --git a/resources/modules/slyguy/session.py b/resources/modules/slyguy/session.py
+index 749fbaf..05521e3 100644
+--- a/resources/modules/slyguy/session.py
++++ b/resources/modules/slyguy/session.py
+@@ -1,3 +1,4 @@
++import ipaddress
+ import json
+ import socket
+ import shutil
+@@ -296,8 +297,27 @@ class SessionAdapter(requests.adapters.HTTPAdapter):
+         return addresses
+ 
+ 
++def broker_invocation_route():
++    module = sys.modules.get('broker_routing')
++    return module.route_for_invocation() if module else None
++
++
++def broker_proxy(route, url):
++    if route == 'direct':
++        return None
++    host = urlparse(url).hostname
++    if host and host.rstrip('.').lower() == 'localhost':
++        return None
++    try:
++        address = ipaddress.ip_address(host)
++    except ValueError:
++        return route
++    mapped = getattr(address, 'ipv4_mapped', None)
++    return None if (mapped or address).is_loopback else route
++
++
+ class RawSession(requests.Session):
+-    def __init__(self, verify=None, timeout=None, auto_close=True, ssl_ciphers=SSL_CIPHERS, ssl_options=SSL_OPTIONS, proxy=None, ip_mode=None, interface_ip=None):
++    def __init__(self, verify=None, timeout=None, auto_close=True, ssl_ciphers=SSL_CIPHERS, ssl_options=SSL_OPTIONS, proxy=None, ip_mode=None, interface_ip=None, broker_route=None):
+         if DEPENDENCIES_ADDON_ID.lower() not in str(urllib3).lower():
+             raise SessionError("{} must be imported from slyguy.dependencies. sys.path issue?".format(str(urllib3)))
+ 
+@@ -307,6 +327,7 @@ class RawSession(requests.Session):
+         self._rewrites = []
+         self._session_cache = {}
+         self._proxy = proxy
++        self._broker_route = broker_route or broker_invocation_route()
+         self._ip_mode = ip_mode
+         self._interface_ip = interface_ip
+         self._cert = None
+@@ -403,6 +424,12 @@ class RawSession(requests.Session):
+     def __del__(self):
+         self.close()
+ 
++    def send(self, request, **kwargs):
++        if self._broker_route:
++            proxy = broker_proxy(self._broker_route, request.url)
++            kwargs['proxies'] = {'http': proxy, 'https': proxy} if proxy else {}
++        return super(RawSession, self).send(request, **kwargs)
++
+     def request(self, method, url, log_url=None, **kwargs):
+         req = requests.Request(method, url, params=kwargs.pop('params', None))
+         url = req.prepare().url
+@@ -418,7 +445,10 @@ class RawSession(requests.Session):
+             'url': url,
+         }
+ 
+-        if url in self._session_cache:
++        if self._broker_route:
++            session_data['proxy'] = broker_proxy(self._broker_route, url)
++            session_data['interface_ip'] = None
++        elif url in self._session_cache:
+             session_data = self._session_cache[url]
+         elif self._rewrites:
+             for row in self._rewrites:
+@@ -455,7 +485,7 @@ class RawSession(requests.Session):
+         if session_data['url'] != url:
+             log.debug("URL Changed: {}".format(session_data['url']))
+ 
+-        if session_data['proxy'] is None:
++        if not self._broker_route and session_data['proxy'] is None:
+             session_data['proxy'] = self._get_proxy()
+ 
+         if session_data['proxy']:
