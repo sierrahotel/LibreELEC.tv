@@ -48,17 +48,19 @@ def edit_cutvam(settings, dialog, routes, addon):
         module.removeprefix("resources.lib.").removeprefix("channels.").replace(".", " / ").upper()
         for module in modules
     ]
-    while (selected := dialog.select(addon["name"], labels)) >= 0:
+    selected = -1
+    while (selected := dialog.select(addon["name"], labels, preselect=selected)) >= 0:
         if selected == 0:
             edit_route(settings, dialog, routes, CUTVAM, labels[selected])
             continue
         module = modules[selected - 1]
         provider_key = f"{CUTVAM}/{module}"
         entries = sorted(providers[module].items(), key=lambda entry: (entry[1].casefold(), entry[0]))
-        choice = dialog.select(labels[selected], ["Provider default"] + [
+        entry_labels = ["Provider default"] + [
             f"{label} ({item})" for item, label in entries
-        ])
-        if choice >= 0:
+        ]
+        choice = -1
+        while (choice := dialog.select(labels[selected], entry_labels, preselect=choice)) >= 0:
             key = provider_key if choice == 0 else f"{provider_key}/{entries[choice - 1][0]}"
             edit_route(settings, dialog, routes, key, labels[selected])
 
@@ -69,14 +71,18 @@ def main():
     try:
         addons = video_addons()
         routes = parse_routes(settings)
-        names = ["Listener settings"] + [
-            f"{addon['name']}  [{ROUTE_LABELS[routes.get(addon['addonid'], '')]}]"
-            for addon in addons
-        ]
-        selected = dialog.select("Broker routing", names)
-        if selected == 0:
-            settings.openSettings()
-        elif selected > 0:
+        selected = -1
+        while True:
+            names = ["Listener settings"] + [
+                f"{addon['name']}  [{ROUTE_LABELS[routes.get(addon['addonid'], '')]}]"
+                for addon in addons
+            ]
+            selected = dialog.select("Broker routing", names, preselect=selected)
+            if selected < 0:
+                break
+            if selected == 0:
+                settings.openSettings()
+                continue
             addon = addons[selected - 1]
             if addon["addonid"] == CUTVAM:
                 edit_cutvam(settings, dialog, routes, addon)

@@ -1,3 +1,5 @@
+import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -7,7 +9,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     import requests
@@ -41,6 +43,61 @@ class Settings:
 
     def getSettingBool(self, key):
         return self.values[key]
+
+    def setSettingString(self, key, value):
+        self.values[key] = value
+
+
+class ConfigureTest(unittest.TestCase):
+    def test_listener_choices_return_to_the_edited_row(self):
+        settings = Settings()
+        dialog = Mock()
+        addon = {"addonid": CUTVAM, "name": "Catch-up TV & More", "path": "/cutvam"}
+        other = {"addonid": "plugin.video.example", "name": "Example video"}
+        bbc_module = "resources.lib.channels.uk.bbc"
+        c4_module = "resources.lib.channels.uk.channel4"
+        inventory = {bbc_module: {"BBC1": "BBC One"}, c4_module: {"all4": "All 4", "C4": "Channel 4"}}
+        spec = importlib.util.spec_from_file_location("broker_routing_configure", ADDON_PATH / "configure.py")
+        configure = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {name: Mock() for name in ("xbmc", "xbmcaddon", "xbmcgui", "xbmcvfs")}):
+            spec.loader.exec_module(configure)
+        configure.xbmcgui.Dialog.return_value = dialog
+        configure.xbmcaddon.Addon.return_value = settings
+
+        # Each step gives the dialog title, the highlighted index, and the user's selection.
+        steps = [
+            ("Broker routing", -1, 1),
+            (addon["name"], -1, 2),
+            ("UK / CHANNEL4", -1, 2),
+            ("UK / CHANNEL4", 0, 3),  # Set the Channel 4 override.
+            ("UK / CHANNEL4", 2, 2),  # Reopen the same override.
+            ("UK / CHANNEL4", 3, -1),  # Cancel the listener chooser.
+            ("UK / CHANNEL4", 2, 0),  # Move to Provider default.
+            ("UK / CHANNEL4", 0, 2),  # Set the provider default.
+            ("UK / CHANNEL4", 0, -1),  # Back to the CUTVAM provider list.
+            (addon["name"], 2, -1),  # Back to the add-on list.
+            ("Broker routing", 1, 2),
+            (other["name"], 0, 1),
+            ("Broker routing", 2, -1),
+        ]
+        dialog.select.side_effect = [selection for _, _, selection in steps]
+        with patch.object(configure, "video_addons", return_value=[addon, other]), \
+                patch.object(configure, "menu_entries", return_value=inventory):
+            configure.main()
+
+        self.assertEqual(
+            [(call.args[0], call.kwargs["preselect"]) for call in dialog.select.call_args_list],
+            [(title, focus) for title, focus, _ in steps],
+        )
+        self.assertEqual(dialog.select.call_args_list[4].args[1][2], "Channel 4 (C4)")
+        self.assertEqual(dialog.select.call_args_list[8].args[1][0], "Provider default")
+        self.assertEqual(dialog.select.call_args.args[1][2], "Example video  [Direct]")
+        self.assertEqual(json.loads(settings.getSetting("routes")), {
+            f"{CUTVAM}/{c4_module}/C4": "regional",
+            f"{CUTVAM}/{c4_module}": "local",
+            other["addonid"]: "direct",
+        })
+        dialog.ok.assert_not_called()
 
 
 @contextmanager

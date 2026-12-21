@@ -15,7 +15,7 @@ SlyGuy playback, then install the patched Common package. Recheck the patch
 after updating Common.
 
 From `tools/broker-routing`, package the settings add-on with
-`python3 -m zipfile -c script.broker.routing-0.1.0.zip script.broker.routing`.
+`python3 -m zipfile -c script.broker.routing-0.1.1.zip script.broker.routing`.
 Install it using Kodi's **Install from zip file** and open **Broker routing**
 under program add-ons.
 
