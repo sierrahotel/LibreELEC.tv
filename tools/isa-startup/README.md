@@ -1,6 +1,12 @@
+Revision 13 adds `run-playback-init.py --source /path/to/patched/ISA`: 21
+selection-transaction cases against production code with stream/service doubles,
+also passing ASan/UBSan. Together with the four existing suites, 111 native
+cases pass. See [playback initialization](../../docs/isa/playback-initialization.md).
+The Kodi image must include patch 900.11 to activate this optimization.
+
 # ISA startup initialization: stage 1
 
-Current package: **21.5.26.12**. It retains the .11 metadata window and adds
+Current package: **21.5.26.13**. It retains the .11 metadata window and adds
 `907-first-media-priming.patch`. See [first-media-priming.md](../../docs/isa/first-media-priming.md)
 and
 [startup-concurrency.md](../../docs/isa/startup-concurrency.md).

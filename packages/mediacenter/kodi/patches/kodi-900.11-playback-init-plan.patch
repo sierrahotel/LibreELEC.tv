@@ -1,0 +1,184 @@
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index a1d229b..64b43aa 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -367,6 +367,7 @@ public:
+ protected:
+   virtual void EnableStream(int id, bool enable) {}
+   virtual void OpenStream(int id) {}
++  virtual void PlanStreams(int videoId, int audioId) {}
+   virtual CDemuxStream* GetStream(int iStreamId) const = 0;
+   virtual std::string GetStreamCodecName(int iStreamId) { return ""; }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
+index 0cdf8c3..5767471 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
+@@ -728,6 +728,11 @@ void CDVDDemuxClient::EnableStream(int id, bool enable)
+   }
+ }
+ 
++void CDVDDemuxClient::PlanStreams(int videoId, int audioId)
++{
++  if (m_IDemux) m_IDemux->PlanStreams(videoId, audioId);
++}
++
+ void CDVDDemuxClient::OpenStream(int id)
+ {
+   // OpenStream may change some parameters
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h
+index 9b5ac42..4b80310 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h
+@@ -42,6 +42,7 @@ public:
+   std::string GetStreamCodecName(int iStreamId) override;
+   void EnableStream(int id, bool enable) override;
+   void OpenStream(int id) override;
++  void PlanStreams(int videoId, int audioId) override;
+   void SetVideoResolution(unsigned int width, unsigned int height) override;
+ 
+ protected:
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+index 4633757..4e72e5d 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+@@ -138,6 +138,7 @@ public:
+     virtual std::vector<CDemuxStream*> GetStreams() const = 0;
+     virtual void EnableStream(int iStreamId, bool enable) {}
+     virtual bool OpenStream(int iStreamId) { return false; }
++    virtual void PlanStreams(int videoId, int audioId) {}
+     virtual int GetNrOfStreams() const = 0;
+     virtual void SetSpeed(int iSpeed) = 0;
+     virtual void FillBuffer(bool mode) {}
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
+index daf66ce..c632740 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "InputStreamAddon.h"
++#include "cores/VideoPlayer/PlaybackInitPlan.h"
+ 
+ #include "addons/addoninfo/AddonInfo.h"
+ #include "addons/addoninfo/AddonType.h"
+@@ -565,6 +566,18 @@ void CInputStreamAddon::EnableStream(int streamId, bool enable)
+   m_ifc.inputstream->toAddon->enable_stream(m_ifc.inputstream, streamId, enable);
+ }
+ 
++void CInputStreamAddon::PlanStreams(int videoId, int audioId)
++{
++  // Old/other add-ons never receive the fork-private notifications. Reuse the
++  // existing callback only after explicit capability negotiation (ABI unchanged).
++  if (!(m_caps.m_mask & PlaybackInit::CAPABILITY) || !m_ifc.inputstream->toAddon->enable_stream)
++    return;
++  auto notify = [this](int id, bool enabled) {
++    m_ifc.inputstream->toAddon->enable_stream(m_ifc.inputstream, id, enabled);
++  };
++  PlaybackInit::Send(m_caps.m_mask, videoId, audioId, notify);
++}
++
+ bool CInputStreamAddon::OpenStream(int streamId)
+ {
+   if (!m_ifc.inputstream->toAddon->open_stream)
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.h b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.h
+index 7635962..fc880b4 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.h
+@@ -83,6 +83,7 @@ public:
+   std::vector<CDemuxStream*> GetStreams() const override;
+   void EnableStream(int streamId, bool enable) override;
+   bool OpenStream(int streamid) override;
++  void PlanStreams(int videoId, int audioId) override;
+ 
+   int GetNrOfStreams() const override;
+   void SetSpeed(int speed) override;
+diff --git a/xbmc/cores/VideoPlayer/PlaybackInitPlan.h b/xbmc/cores/VideoPlayer/PlaybackInitPlan.h
+new file mode 100644
+index 0000000..a5b4b2f
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/PlaybackInitPlan.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <array>
++#include <cstdint>
++
++// Private v4 fork protocol over enable_stream. No C ABI/table layout change.
++// The host sends these notifications only after seeing CAPABILITY. Positive
++// IDs are intended candidates, not permission to parse, enable or consume media.
++namespace PlaybackInit
++{
++constexpr uint32_t CAPABILITY = 1u << 30;
++constexpr int BEGIN = -2147483001;
++constexpr int COMMIT = -2147483002;
++constexpr int CANCEL = -2147483003;
++
++// Old hosts do not send this sequence; old add-ons do not advertise the bit.
++template<class Notify>
++void Send(uint32_t capabilities, int video, int audio, Notify notify)
++{
++  if (!(capabilities & CAPABILITY)) return;
++  notify(CANCEL, false);
++  if (video < 0 || audio < 0) return;
++  notify(BEGIN, true);
++  notify(video, true);
++  notify(audio, true);
++  notify(COMMIT, true);
++}
++
++// Session-thread transaction. Invalid/extra/duplicate IDs invalidate the batch.
++class Plan
++{
++public:
++  void Reset() { collecting = false; valid = true; count = 0; ids = {{-1, -1}}; }
++  void Begin() { Reset(); collecting = true; }
++  bool Add(int id)
++  {
++    if (!collecting) return false;
++    if (id < 0 || count >= ids.size() || (count && ids[0] == id)) valid = false;
++    else ids[count++] = id;
++    return true;
++  }
++  bool Commit() { const bool ok = collecting && valid && count == 2; collecting = false; return ok; }
++  std::array<int, 2> ids{{-1, -1}};
++private:
++  bool collecting{false}, valid{true};
++  unsigned count{0};
++};
++}
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 5a42065..6f8b17f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -888,7 +888,21 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+   // open video stream
+   valid   = false;
+ 
++  // Announce the intended first candidates without opening readers. Actual
++  // opens below retain their normal ordering, re-evaluation and fallback loops.
++  m_pDemuxer->PlanStreams(-1, -1);
+   PredicateVideoFilter vf(m_processInfo->GetVideoSettings().m_VideoStream);
++  if (!m_playerOptions.videoOnly)
++  {
++    const auto videos = m_SelectionStreams.Get(STREAM_VIDEO, vf);
++    PredicateAudioFilter af(m_processInfo->GetVideoSettings().m_AudioStream, m_playerOptions.preferStereo);
++    const auto audios = m_SelectionStreams.Get(STREAM_AUDIO, af);
++    if (!videos.empty() && !audios.empty() &&
++        STREAM_SOURCE_MASK(videos.front().source) == STREAM_SOURCE_DEMUX &&
++        STREAM_SOURCE_MASK(audios.front().source) == STREAM_SOURCE_DEMUX &&
++        videos.front().demuxerId == audios.front().demuxerId)
++      m_pDemuxer->PlanStreams(videos.front().id, audios.front().id);
++  }
+   for (const auto &stream : m_SelectionStreams.Get(STREAM_VIDEO, vf))
+   {
+     if (OpenStream(m_CurrentVideo, stream.demuxerId, stream.id, stream.source, reset))
+@@ -927,6 +941,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+   // enable  or disable subtitles
+   bool visible = m_processInfo->GetVideoSettings().m_SubtitleOn;
+ 
++  m_pDemuxer->PlanStreams(-1, -1); // Release unused candidates after fallback.
++
+   // open subtitle stream
+   SelectionStream as = m_SelectionStreams.Get(STREAM_AUDIO, GetAudioStream());
+   PredicateSubtitlePriority psp(as.language,

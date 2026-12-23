@@ -2,7 +2,7 @@
 
 This guide documents upstream ISA **21.5.26-Omega** at commit
 `23408503aa0330e5b731977f451bbacf32992e4f`, with this project's LibreELEC
-broker patches and the project startup fixes for package **21.5.26.12**. It describes
+broker patches and the project startup fixes for package **21.5.26.13**. It describes
 the inspected code, not every ISA release. The startup fix has native regression
 coverage; target playback validation is still pending.
 
@@ -82,3 +82,5 @@ Upstream source is available at the
 Project behavior is added by the ordered patches described in
 [maintenance](maintenance.md). The source annotations are delivered as a separate
 comment-only patch, so they reach the source actually compiled by LibreELEC.
+
+Revision 13 adds [coordinated playback initialization](playback-initialization.md).

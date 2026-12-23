@@ -16,10 +16,11 @@ second independently maintained deployment branch.
 | 905 | `905-dash-live-start-anchor.patch` | Shared presentation-time anchor for initial DASH live startup |
 | 906 | `906-dash-startup-downloads.patch` | Two original HTTP requests for independent DASH metadata probes, with bounded staging |
 | 907 | `907-first-media-priming.patch` | Prime selected playback A/V media before reader waits, using existing workers |
+| 908 | `908-playback-initialization-plan.patch` | Capability-gated Kodi intended-pair hints and original init requests |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
-The recipe retains upstream 21.5.26 and sets package revision 12. Patch 904 changes
+The recipe retains upstream 21.5.26 and sets package revision 13. Patch 904 changes
 comments only; it introduces no additional behavior beyond the prepared revision-7
 startup fix. Patch 905 adds the [live-start anchor](live-start-anchor.md).
 Patch 906 now adds [startup concurrency](startup-concurrency.md). The former
@@ -71,7 +72,7 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.12.zip` and restart Kodi. Local validation used
+Install `inputstream.adaptive-21.5.26.13.zip` and restart Kodi. Local validation used
 verified package/source subsets rather than a full Pi build tree; no target addon
 binary was built in that validation environment.
 
@@ -142,3 +143,6 @@ transport, update the routing and cancellation descriptions; when changing
 workers, update the ownership table; when changing initialization reuse, update
 the record-versus-byte-cache distinction and its tests. Record observed timing
 separately from predicted savings.
+
+Revision 13 requires the matched Kodi 900.11 patch to enable init overlap.
+See [the protocol, staging, validation and compatibility guide](playback-initialization.md).
