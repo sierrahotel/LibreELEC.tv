@@ -1,0 +1,480 @@
+diff --git a/src/Session.cpp b/src/Session.cpp
+index 0a2307f..b1d75a3 100644
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -641,6 +641,9 @@ bool CSession::InitializePeriod(bool isSessionOpened /* = false */)
+   // exposes one representation per adaptation set; manual modes can expose more.
+   // Creating these descriptors does not yet start every track's media download.
+   m_streams.clear();
++  // Invalidate completed responses and reject late inserts from the old period.
++  // The tree owns one bounded cache across temporary probes and real streams.
++  m_adaptiveTree->m_initResponses.Clear();
+ 
+   if (!isPsshChanged)
+   {
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 4a4e584..4f4cd49 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -122,8 +122,8 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+                                             std::vector<uint8_t>* downloadData)
+ {
+   // One HTTP response feeds either a caller-owned byte vector or this stream's
+-  // segment buffer. OnDataArrived may process bytes before buffering them, so a
+-  // future init-resource cache must distinguish HTTP bytes from processed data.
++  // segment buffer. OnDataArrived may process bytes before buffering them, so
++  // init-response reuse retains HTTP bytes before that per-stream processing.
+   if (downloadInfo.m_url.empty() || m_tree->IsStopping())
+     return false;
+ 
+@@ -136,6 +136,56 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+   // Append stream parameters
+   URL::AppendParameters(url, m_streamParams);
+ 
++  // Share only explicit DASH init GETs. Cookie-managed requests retain their
++  // existing transport path because implicit cookie state is not in this key.
++  bool reuseCandidate = m_tree->GetTreeType() == TreeType::DASH && !downloadData &&
++      downloadInfo.m_segmentBuffer && downloadInfo.m_segmentBuffer->segment.IsInitialization() &&
++      !CSrvBroker::GetKodiProps().GetConfig().internalCookies;
++  const auto transportContext = reuseCandidate ? CURL::InitializationReuseContext(url) : std::nullopt;
++  reuseCandidate = reuseCandidate && transportContext.has_value();
++  InitSegmentCache::Key reuseKey;
++  if (reuseCandidate)
++  {
++    const auto* rep = downloadInfo.m_segmentBuffer->rep;
++    reuseKey = InitSegmentCache::MakeKey(url, headers, CSrvBroker::GetKodiProps().GetBrokerRoute(),
++        reinterpret_cast<uintptr_t>(current_adp_), reinterpret_cast<uintptr_t>(rep), rep->GetPsshSetPos());
++    reuseKey.transport = *transportContext;
++    reuseKey.period = reinterpret_cast<uintptr_t>(current_period_);
++    reuseKey.generation = m_tree->m_initResponses.Generation();
++  }
++  auto consume = [&](const uint8_t* data, size_t size, bool last)
++  {
++    if (m_tree->IsStopping()) return false;
++    if (downloadData)
++      downloadData->insert(downloadData->end(), data, data + size);
++    else
++    {
++      {
++        std::lock_guard<std::mutex> lock(thread_data_->mutex_rw_);
++        if (state_ == STOPPED || m_tree->IsStopping()) return false;
++        auto& buffer = downloadInfo.m_segmentBuffer->buffer;
++        m_tree->OnDataArrived(downloadInfo.m_segmentBuffer->segment_number,
++            downloadInfo.m_segmentBuffer->segment.pssh_set_, m_decrypterIv,
++            data, size, buffer, buffer.size(), last);
++      }
++      thread_data_->signal_rw_.notify_all();
++    }
++    return true;
++  };
++  if (reuseCandidate)
++  {
++    if (auto bytes = m_tree->m_initResponses.Get(reuseKey))
++    {
++      const bool complete = InitSegmentCache::Replay(*bytes, consume, [this] { return m_tree->IsStopping(); });
++      if (complete)
++        LOG::Log(LOGDEBUG, "[AS-%u] Initialization reuse: hit (%zu bytes)", clsId, bytes->size());
++      // A hit is not a network measurement and performs no broker byte transfer.
++      return complete;
++    }
++  }
++  std::vector<uint8_t> reuseBytes;
++  bool retaining = reuseCandidate && InitSegmentCache::RequestAllowed(reuseKey);
++
+   const auto* stopping =
+       m_tree->GetTreeType() == TreeType::DASH ? m_tree->GetPlaybackStopFlag() : nullptr;
+   CURL::CUrl curl{url, stopping};
+@@ -166,32 +216,19 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+ 
+       if (downloadStatus == CURL::ReadStatus::CHUNK_READ)
+       {
+-        if (downloadData) // Write the data in to the string
+-        {
+-          downloadData->insert(downloadData->end(), bufferData.begin(), bufferData.begin() + bytesRead);
+-        }
+-        else // Write the data to the segment buffer
++        if (retaining)
+         {
+-          // We only set lastChunk to true in the case of non-chunked transfers, the
+-          // current structure does not allow for knowing the file has finished for
+-          // chunked transfers here - IsEOF() will return true while doing chunked transfers
+-          bool isLastChunk = !isChunked && curl.IsEOF();
++          if (reuseBytes.size() + bytesRead <= InitSegmentCache::ENTRY_BYTES)
++            reuseBytes.insert(reuseBytes.end(), bufferData.begin(), bufferData.begin() + bytesRead);
++          else
+           {
+-            std::lock_guard<std::mutex> lckrw(thread_data_->mutex_rw_);
+-
+-            // The status can be changed after waiting for the lock_guard e.g. video seek/stop
+-            if (state_ == STOPPED)
+-              break;
+-
+-            std::vector<uint8_t>& segmentBuffer = downloadInfo.m_segmentBuffer->buffer;
+-
+-            m_tree->OnDataArrived(downloadInfo.m_segmentBuffer->segment_number,
+-                                  downloadInfo.m_segmentBuffer->segment.pssh_set_, m_decrypterIv,
+-                                  bufferData.data(), bytesRead, segmentBuffer, segmentBuffer.size(),
+-                                  isLastChunk);
++            retaining = false;
++            reuseBytes.clear();
+           }
+-          thread_data_->signal_rw_.notify_all();
+         }
++        // Preserve per-stream processing and the existing final-chunk convention.
++        if (!consume(bufferData.data(), bytesRead, !isChunked && curl.IsEOF()))
++          break;
+       }
+     }
+ 
+@@ -213,6 +250,25 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+       }
+ 
+       size_t totalBytesRead = curl.GetTotalByteRead();
++      if (retaining && !m_tree->IsStopping() && reuseBytes.size() == totalBytesRead)
++      {
++        auto joined = [&curl](const char* name)
++        {
++          std::string result;
++          for (const auto& value : curl.GetResponseHeaders(name))
++          {
++            if (!result.empty()) result += ',';
++            result += value;
++          }
++          return result;
++        };
++        InitSegmentCache::Policy policy{joined("cache-control"), joined("age"), joined("content-length"),
++            joined("content-encoding"), joined("vary"), joined("expires"),
++            !curl.GetResponseHeaders("set-cookie").empty()};
++        const bool stored = m_tree->m_initResponses.Put(reuseKey, std::move(reuseBytes), statusCode, policy);
++        LOG::Log(LOGDEBUG, "[AS-%u] Initialization reuse: %s", clsId,
++                 stored ? "stored" : "not retained (response policy)");
++      }
+       double downloadSpeed = curl.GetDownloadSpeed();
+ 
+       // Set current download speed to repr. chooser (to update average).
+diff --git a/src/common/AdaptiveTree.h b/src/common/AdaptiveTree.h
+index 628052e..4880398 100644
+--- a/src/common/AdaptiveTree.h
++++ b/src/common/AdaptiveTree.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "utils/CryptoUtils.h"
++#include "InitSegmentCache.h"
+ #include "AdaptationSet.h"
+ #include "Period.h"
+ #include "Representation.h"
+@@ -64,6 +65,9 @@ public:
+   PLAYLIST::CAdaptationSet* m_currentAdpSet{nullptr};
+   PLAYLIST::CRepresentation* m_currentRepr{nullptr};
+ 
++  // One memory budget for the playback tree, cleared at period initialization.
++  PLAYLIST::InitSegmentCache m_initResponses;
++
+   std::string manifest_url_;
+   std::string base_url_;
+   
+diff --git a/src/common/InitSegmentCache.h b/src/common/InitSegmentCache.h
+new file mode 100644
+index 0000000..f4741ce
+--- /dev/null
++++ b/src/common/InitSegmentCache.h
+@@ -0,0 +1,250 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <tuple>
++#include <vector>
++
++namespace PLAYLIST
++{
++// Completed, raw initialization responses only. One instance belongs to a
++// playback tree; no global data, disk storage, network waits or worker threads.
++class InitSegmentCache
++{
++public:
++  using Bytes = std::vector<uint8_t>;
++  using Clock = std::chrono::steady_clock;
++  struct Key
++  {
++    std::string url, route, transport;
++    std::map<std::string, std::string> headers;
++    uintptr_t adaptation{0}, representation{0};
++    uint16_t protection{0};
++    uintptr_t period{0};
++    uint64_t generation{0};
++    bool operator<(const Key& other) const
++    {
++      return std::tie(url, route, transport, headers, adaptation, representation, protection, period, generation) <
++             std::tie(other.url, other.route, other.transport, other.headers, other.adaptation,
++                      other.representation, other.protection, other.period, other.generation);
++    }
++  };
++  struct Policy
++  {
++    std::string control, age, length, encoding, vary, expires;
++    bool setsCookie{false};
++  };
++  static constexpr size_t ENTRY_BYTES = 256 * 1024;
++
++  uint64_t Generation()
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    return m_generation;
++  }
++  void Clear()
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    m_entries.clear();
++    m_bytes = 0;
++    // A request captures the generation before starting I/O. Reject its result
++    // if a period transition cleared the cache while that request was running.
++    ++m_generation;
++  }
++
++  explicit InitSegmentCache(size_t entries = 16, size_t bytes = 2 * 1024 * 1024,
++                            size_t entryBytes = ENTRY_BYTES)
++    : m_maxEntries(entries), m_maxBytes(bytes), m_entryBytes(entryBytes) {}
++
++  static std::string Lower(std::string value)
++  {
++    for (auto& c : value)
++      if (c >= 'A' && c <= 'Z')
++        c += 'a' - 'A';
++    return value;
++  }
++  static std::string Trim(std::string value)
++  {
++    const auto a = value.find_first_not_of(" \t\r\n\"");
++    if (a == std::string::npos) return {};
++    return value.substr(a, value.find_last_not_of(" \t\r\n\"") - a + 1);
++  }
++  static std::optional<uint64_t> Number(const std::string& value)
++  {
++    uint64_t number = 0;
++    const auto s = Trim(value);
++    auto result = std::from_chars(s.data(), s.data() + s.size(), number);
++    if (result.ec != std::errc() || result.ptr != s.data() + s.size()) return std::nullopt;
++    return number;
++  }
++  static bool Forbidden(const std::string& control)
++  {
++    const auto s = Lower(control);
++    return s.find("no-store") != std::string::npos || s.find("no-cache") != std::string::npos;
++  }
++  static std::optional<uint64_t> MaxAge(const std::string& control)
++  {
++    const auto s = Lower(control);
++    size_t begin = 0;
++    std::optional<uint64_t> result;
++    while (begin < s.size())
++    {
++      const auto end = s.find(',', begin);
++      const auto part = s.substr(begin, end - begin);
++      const auto eq = part.find('=');
++      if (Trim(part.substr(0, eq)) == "max-age")
++      {
++        const uint64_t value = eq == std::string::npos ? 0 : Number(part.substr(eq + 1)).value_or(0);
++        result = result ? std::min(*result, value) : value;
++      }
++      if (end == std::string::npos) break;
++      begin = end + 1;
++    }
++    return result;
++  }
++  static bool Public(const std::string& control)
++  {
++    const auto s = Lower(control);
++    size_t begin = 0;
++    while (begin < s.size())
++    {
++      const auto end = s.find(',', begin);
++      if (Trim(s.substr(begin, end - begin)) == "public") return true;
++      if (end == std::string::npos) break;
++      begin = end + 1;
++    }
++    return false;
++  }
++  static Key MakeKey(std::string url, const std::map<std::string,std::string>& headers,
++                     std::string route, uintptr_t adaptation, uintptr_t representation,
++                     uint16_t protection)
++  {
++    Key key{std::move(url), std::move(route), {}, {}, adaptation, representation, protection};
++    for (const auto& header : headers)
++    {
++      auto& value = key.headers[Lower(header.first)];
++      // Preserve case-duplicate header values rather than merging distinct
++      // request contexts. NUL is an internal separator, never sent on the wire.
++      value += '\0';
++      value += header.second;
++    }
++    return key;
++  }
++  static bool RequestAllowed(const Key& key)
++  {
++    size_t bytes = key.url.size() + key.route.size() + key.transport.size();
++    for (const auto& h : key.headers)
++    {
++      bytes += h.first.size() + h.second.size();
++      auto value = h.second;
++      std::replace(value.begin(), value.end(), '\0', ',');
++      if (h.first == "cache-control" && (Forbidden(value) || MaxAge(value) == 0)) return false;
++      if (h.first == "pragma" && Forbidden(value)) return false;
++    }
++    return bytes <= 8192 && (key.url.rfind("https://",0) == 0 || key.url.rfind("http://",0) == 0);
++  }
++
++  std::shared_ptr<const Bytes> Get(const Key& key, Clock::time_point now = Clock::now())
++  {
++    if (!RequestAllowed(key)) return {};
++    std::lock_guard<std::mutex> lock(m_mutex);
++    if (key.generation != m_generation) return {};
++    Expire(now);
++    auto it = m_entries.find(key);
++    if (it == m_entries.end()) return {};
++    it->second.used = ++m_sequence;
++    // The caller owns an immutable reference after releasing this mutex. A
++    // concurrent eviction/clear cannot invalidate a replay already in progress.
++    return it->second.bytes;
++  }
++
++  template<class Sink, class Stopped>
++  static bool Replay(const Bytes& bytes, Sink&& sink, Stopped&& stopped)
++  {
++    if (bytes.empty()) return false;
++    for (size_t offset = 0; offset < bytes.size();)
++    {
++      if (stopped()) return false;
++      const size_t count = std::min<size_t>(32768, bytes.size() - offset);
++      if (!sink(bytes.data() + offset, count, offset + count == bytes.size())) return false;
++      offset += count;
++    }
++    return !stopped();
++  }
++
++  bool Put(const Key& key, Bytes bytes, int status, const Policy& policy,
++           Clock::time_point now = Clock::now())
++  {
++    // Call only after successful EOF and cancellation/byte-count checks. Keep
++    // only identity-encoded bodies so Content-Length is directly verifiable.
++    if (!RequestAllowed(key) || (status != 200 && status != 206) || bytes.empty() ||
++        bytes.size() > m_entryBytes || bytes.size() > m_maxBytes || !m_maxEntries ||
++        Forbidden(policy.control) || policy.setsCookie || !policy.vary.empty() ||
++        (!policy.encoding.empty() && Lower(Trim(policy.encoding)) != "identity")) return false;
++    if (status == 206 && key.headers.find("range") == key.headers.end()) return false;
++    if (!policy.length.empty() && Number(policy.length) != bytes.size()) return false;
++    auto maxAge = MaxAge(policy.control);
++    // Kodi's pooled-cookie query cannot inventory every concurrent handle.
++    // External VFS bodies therefore need explicit public freshness, so reuse
++    // does not depend on inferring an unobserved implicit-cookie identity.
++    if (key.transport == "kodi-vfs-cookiefree" && (!Public(policy.control) || !maxAge))
++      return false;
++    if (!maxAge && !policy.expires.empty()) return false; // Avoid heuristics over explicit expiry.
++    uint64_t lifetime = 10;
++    if (maxAge)
++    {
++      auto age = policy.age.empty() ? std::optional<uint64_t>(0) : Number(policy.age);
++      if (!age || *age >= *maxAge) return false;
++      lifetime = std::min(lifetime, *maxAge - *age);
++    }
++    auto requestControl = key.headers.find("cache-control");
++    if (requestControl != key.headers.end())
++    {
++      auto value = requestControl->second;
++      std::replace(value.begin(), value.end(), '\0', ',');
++      if (auto requestAge = MaxAge(value))
++        lifetime = std::min(lifetime, *requestAge);
++    }
++    if (!lifetime) return false;
++    auto body = std::make_shared<const Bytes>(std::move(bytes));
++    // Only metadata lookup/eviction is serialized. Never hold the cache mutex
++    // while reading the network or invoking stream-specific processing.
++    std::lock_guard<std::mutex> lock(m_mutex);
++    if (key.generation != m_generation) return false;
++    Expire(now);
++    auto old = m_entries.find(key);
++    if (old != m_entries.end()) Erase(old);
++    while (!m_entries.empty() && (m_entries.size() >= m_maxEntries || m_bytes + body->size() > m_maxBytes))
++    {
++      auto least = std::min_element(m_entries.begin(), m_entries.end(),
++          [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
++      Erase(least);
++    }
++    m_bytes += body->size();
++    m_entries.emplace(key, Entry{body, now + std::chrono::seconds(lifetime), ++m_sequence});
++    return true;
++  }
++
++private:
++  struct Entry { std::shared_ptr<const Bytes> bytes; Clock::time_point expires; uint64_t used; };
++  using Entries = std::map<Key,Entry>;
++  void Erase(Entries::iterator it) { m_bytes -= it->second.bytes->size(); m_entries.erase(it); }
++  void Expire(Clock::time_point now)
++  {
++    for (auto it = m_entries.begin(); it != m_entries.end();)
++      if (it->second.expires <= now) { auto expired = it++; Erase(expired); } else ++it;
++  }
++  Entries m_entries;
++  std::mutex m_mutex;
++  size_t m_maxEntries, m_maxBytes, m_entryBytes, m_bytes{0};
++  uint64_t m_sequence{0};
++  uint64_t m_generation{0};
++};
++} // namespace PLAYLIST
+diff --git a/src/utils/CurlUtils.cpp b/src/utils/CurlUtils.cpp
+index dbc8d8a..77196c1 100644
+--- a/src/utils/CurlUtils.cpp
++++ b/src/utils/CurlUtils.cpp
+@@ -186,6 +186,20 @@ void StoreCookies(std::string_view url, const std::vector<std::string>& cookiesS
+ }
+ } // unnamed namespace
+ 
++std::optional<std::string> UTILS::CURL::InitializationReuseContext(std::string_view url)
++{
++  if (LoopbackTransfer::Supports(url)) return std::string("local-relay");
++#ifndef INPUTSTREAM_TEST_BUILD
++  std::string cookies;
++  // Kodi also returns false for an empty cookie list. Any reported implicit
++  // cookies disable reuse; explicit Cookie headers remain part of the key.
++  kodi::vfs::GetCookies(std::string(url), cookies);
++  if (cookies.empty())
++    return std::string("kodi-vfs-cookiefree");
++#endif
++  return std::nullopt;
++}
++
+ UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping)
+ {
+   if (m_file.CURLCreate(url.data()))
+diff --git a/src/utils/CurlUtils.h b/src/utils/CurlUtils.h
+index eb03fec..c27eb07 100644
+--- a/src/utils/CurlUtils.h
++++ b/src/utils/CurlUtils.h
+@@ -19,6 +19,7 @@
+ #include <iostream>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ 
+@@ -28,6 +29,10 @@ namespace CURL
+ {
+ class LoopbackTransfer;
+ 
++// Identify an eligible transport without issuing a request. Implicit VFS
++// cookie observations cause a bypass; VFS responses also need public freshness.
++std::optional<std::string> InitializationReuseContext(std::string_view url);
++
+ enum class ReadStatus
+ {
+   IS_EOF, // The end-of-file is reached

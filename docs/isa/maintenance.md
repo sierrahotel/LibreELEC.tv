@@ -14,12 +14,14 @@ second independently maintained deployment branch.
 | 903 | `903-startup-initialization.patch` | Reuse matching initialization records at source |
 | 904 | `904-isa-documentation.patch` | Source comments describing ownership, transport, selection and lifecycle |
 | 905 | `905-dash-live-start-anchor.patch` | Shared presentation-time anchor for initial DASH live startup |
+| 906 | `906-dash-initialization-reuse.patch` | Bounded playback-tree initialization-response reuse |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
-The recipe retains upstream 21.5.26 and sets package revision 8. Patch 904 changes
+The recipe retains upstream 21.5.26 and sets package revision 9. Patch 904 changes
 comments only; it introduces no additional behavior beyond the prepared revision-7
 startup fix. Patch 905 adds the [live-start anchor](live-start-anchor.md).
+Patch 906 adds [initialization-response reuse](initialization-reuse.md).
 
 Some older patches are also staged from hls-broker helpers. The older preparation
 script writes revision 6, so build this updated LibreELEC package directly for
@@ -41,6 +43,7 @@ Paths below are relative to the ISA source checkout.
 | `src/parser/{DASH,HLS,Smooth}Tree.*` | Manifest-specific parsing and segment discovery |
 | `src/common/Period.*` | Protection-record identity, indices and usage counts |
 | `src/common/AdaptationSet.*`, `Representation.*` | Track alternatives, codec/resolution/bitrate data and timelines |
+| `src/common/InitSegmentCache.h` | Immutable response bodies, matching, policy, expiry, bounded storage and replay |
 | `src/common/AdaptiveStream.*` | Init/media request construction, downloads, buffering and quality transitions |
 | `src/common/Chooser*.cpp`, `ReprSelector.*` | Chooser modes, settings/property overrides and rendition scoring |
 | `src/common/BrokerBandwidth.*` | Lease protocol, renewal, admission waits and releases |
@@ -62,7 +65,7 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.8.zip` and restart Kodi. Local validation used
+Install `inputstream.adaptive-21.5.26.9.zip` and restart Kodi. Local validation used
 verified package/source subsets rather than a full Pi build tree; no target addon
 binary was built in that validation environment.
 
@@ -77,6 +80,14 @@ annotation; GCC preprocessing comparison found no non-comment changes in the
 19 annotated source/header files. All five patches applied cleanly and recreated
 those files exactly, and seven relative document links were checked. No full
 addon build or new playback timing was performed for the documentation change.
+
+Revision 9 validation: all 83 initialization-reuse cases passed natively and
+under AddressSanitizer/UndefinedBehaviorSanitizer (leak checking disabled in this
+traced executor). The existing 19 anchor and 17 initialization-record cases also
+passed. All seven ordered patches were checked against the clean source subset.
+The cache tests compile the production cache/replay helper; they do not execute
+Kodi VFS, the complete download pipeline or a real server/CDM. A full target
+build and playback capture remain necessary.
 
 For a target test, compare Channel 4, Channel 5 and direct Kayo with the same
 initial ISA settings. Capture addon invocation, manifest completion, license

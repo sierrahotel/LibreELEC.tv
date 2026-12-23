@@ -6,8 +6,9 @@ A new cache is **not required for correct playback**. After the source fix,
 a small initialization-only cache remains a reasonable optional optimization.
 The latnc4 target capture confirmed revision 21.5.26.7 removed seven redundant
 video-init requests. Revision 21.5.26.8 addresses the separately observed DASH
-startup alignment issue with a [shared anchor](live-start-anchor.md). No cache
-or additional startup fetch concurrency has been implemented.
+startup alignment issue with a [shared anchor](live-start-anchor.md). Revision
+21.5.26.9 now implements [bounded initialization-response reuse](initialization-reuse.md).
+No additional startup fetch concurrency is introduced.
 
 ## Why the original repetition occurred
 
@@ -58,14 +59,14 @@ The logs establish repeated URLs and lengths, not byte-for-byte body identity.
 They are also pre-fix captures. Predicted request-count and timing changes still
 need a post-fix playback capture.
 
-## Constraints for a later cache prototype
+## Constraints implemented in revision 9
 
 The useful scope is successfully completed, explicitly identified initialization
 responses within one playback session and period. Prefer sharing immutable bytes
 between probe and playback consumers over transferring a live probe stream:
 `CStream` also owns worker synchronization, reader/parser state and enable state.
 
-An implementation would need all of the following:
+The implementation follows these boundaries:
 
 - A session/tree owner that outlives both the temporary probe and real stream;
   per-`CStream` storage cannot bridge their lifetimes.
@@ -84,14 +85,15 @@ An implementation would need all of the following:
 - Accounting that reports actual transferred bytes to the network/broker path
   and excludes cache-hit latency from network-bandwidth estimates.
 
-This is a design boundary, not a claim that such a facility already exists.
-Whether the extra implementation is worthwhile depends on the measured residual
-startup delay after patch 903.
+The raw-body cache is now implemented in patch 906. Request/response eligibility
+is deliberately conservative; duplicate URLs alone do not guarantee a hit. See
+the reuse guide for exact bounds, lifecycle, policies and test limitations.
 
 ## What to optimize next
 
-Measure the source fix first. If the remaining repeated init GETs are material,
-prototype bounded session-local init reuse. Investigate addon request preparation
-and connection reuse as separate opportunities. Parallelize only independent
-requests that remain; two concurrent startup fetches per playback session is the
-initial design limit, not a global cap on existing ISA workers.
+Validate revision 9 on the Pi clients: correlate `Initialization reuse: stored`
+and `hit` with actual init GET counts and startup milestones. Investigate addon
+request preparation and connection reuse as separate opportunities afterwards.
+Parallelize only independent requests that remain; two concurrent startup
+fetches per playback session is the initial design limit, not a global cap on
+existing ISA workers.

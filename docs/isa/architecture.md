@@ -51,19 +51,22 @@ downloaded initialization bytes and segment buffers.
 | Adaptive stream segment buffers | Bytes being downloaded/read for a stream | One `AdaptiveStream` |
 | `CAdaptiveByteStream` | Access to its adaptive stream | One adapter; no independent shared body cache |
 | `AP4_File` and sample reader | Parsed container/track/sample state | One `CStream` |
+| `InitSegmentCache` | Completed raw DASH initialization responses | One playback tree; cleared on period initialization, 16 entries / 2 MiB / 10 seconds |
 | Period protection records | Metadata and representation reference counts | One period |
 | Internal cookie resources | Cookie state when that configuration is enabled | ISA resource component |
 | Kodi/libcurl connection reuse | Transport/session state | Transport-dependent |
 | `LoopbackTransfer` buffer | Response bytes for one local-relay request | One transfer |
 
 Connection reuse avoids connection setup; it does not eliminate a subsequent
-GET. The inspected `CUrl::Open` VFS path uses `ADDON_READ_NO_CACHE`. There is no
-project session-wide initialization-response cache in this baseline.
+GET. The inspected `CUrl::Open` VFS path uses `ADDON_READ_NO_CACHE`. Patch 906
+adds a separate [initialization-response cache](initialization-reuse.md) before
+that path, shared by temporary probes and playback streams.
 
 `AdaptiveStream::DownloadImpl` can fill a caller vector or pass bytes through
 `AdaptiveTree::OnDataArrived` into segment storage. Format-specific processing
-can happen on the latter path. A future HTTP-body cache must not confuse those
-processed buffers with the original response bytes.
+can happen on the latter path. Reuse stores the original response bytes before
+that processing; every hit invokes normal per-stream processing again. Cache
+hits skip network-speed measurements. No extra worker or fetch pool is added.
 
 ## Execution contexts
 
