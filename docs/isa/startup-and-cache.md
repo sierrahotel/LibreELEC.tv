@@ -8,7 +8,10 @@ The latnc4 target capture confirmed revision 21.5.26.7 removed seven redundant
 video-init requests. Revision 21.5.26.8 addresses the separately observed DASH
 startup alignment issue with a [shared anchor](live-start-anchor.md). Revision
 21.5.26.9 now implements [bounded initialization-response reuse](initialization-reuse.md).
-No additional startup fetch concurrency is introduced.
+No additional startup fetch concurrency is introduced. The supplied revision-9
+Channel 5 log showed no stores/hits: responses failed retention policy. Revision
+21.5.26.10 adds specific debug reasons to identify that failure before changing
+policy or layering concurrency onto the cache.
 
 ## Why the original repetition occurred
 
@@ -91,7 +94,8 @@ the reuse guide for exact bounds, lifecycle, policies and test limitations.
 
 ## What to optimize next
 
-Validate revision 9 on the Pi clients: correlate `Initialization reuse: stored`
+Validate revision 10 on the Pi clients: inspect the specific rejection reason
+and policy summary, then correlate `Initialization reuse: stored`
 and `hit` with actual init GET counts and startup milestones. Investigate addon
 request preparation and connection reuse as separate opportunities afterwards.
 Parallelize only independent requests that remain; two concurrent startup

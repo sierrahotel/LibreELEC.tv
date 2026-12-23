@@ -15,13 +15,16 @@ second independently maintained deployment branch.
 | 904 | `904-isa-documentation.patch` | Source comments describing ownership, transport, selection and lifecycle |
 | 905 | `905-dash-live-start-anchor.patch` | Shared presentation-time anchor for initial DASH live startup |
 | 906 | `906-dash-initialization-reuse.patch` | Bounded playback-tree initialization-response reuse |
+| 907 | `907-init-reuse-diagnostics.patch` | Specific retention rejection reasons and safe policy summaries in debug logs |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
-The recipe retains upstream 21.5.26 and sets package revision 9. Patch 904 changes
+The recipe retains upstream 21.5.26 and sets package revision 10. Patch 904 changes
 comments only; it introduces no additional behavior beyond the prepared revision-7
 startup fix. Patch 905 adds the [live-start anchor](live-start-anchor.md).
 Patch 906 adds [initialization-response reuse](initialization-reuse.md).
+Patch 907 adds diagnostics for the first rule that prevents retention; it does
+not change eligibility, retention limits, scheduling or broker behavior.
 
 Some older patches are also staged from hls-broker helpers. The older preparation
 script writes revision 6, so build this updated LibreELEC package directly for
@@ -65,7 +68,7 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.9.zip` and restart Kodi. Local validation used
+Install `inputstream.adaptive-21.5.26.10.zip` and restart Kodi. Local validation used
 verified package/source subsets rather than a full Pi build tree; no target addon
 binary was built in that validation environment.
 
@@ -88,6 +91,14 @@ passed. All seven ordered patches were checked against the clean source subset.
 The cache tests compile the production cache/replay helper; they do not execute
 Kodi VFS, the complete download pipeline or a real server/CDM. A full target
 build and playback capture remain necessary.
+
+Revision 10 validation: all 113 reuse/helper cases passed natively and with
+AddressSanitizer/UndefinedBehaviorSanitizer (leak checking disabled). These
+include 30 new diagnostic cases, reason-output checks in the existing cases,
+summary classification and arbitrary-header/log-injection checks. All eight
+patches apply cleanly and recreate the two changed source files exactly.
+Package shell syntax, Python compilation and relative document links passed.
+Full addon build and target diagnostic capture remain pending.
 
 For a target test, compare Channel 4, Channel 5 and direct Kayo with the same
 initial ISA settings. Capture addon invocation, manifest completion, license

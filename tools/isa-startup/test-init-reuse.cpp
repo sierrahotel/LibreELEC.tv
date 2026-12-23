@@ -11,7 +11,22 @@ static const auto T = Cache::Clock::time_point{};
 static void Check(bool value) { if (!value) throw std::runtime_error("assertion failed"); }
 static Cache::Key Key() { return Cache::MakeKey("https://cdn.invalid/init.mp4?token=a",{},"http://broker:8101",1,2,3); }
 static bool Put(Cache& c, const Cache::Key& key, Cache::Bytes bytes={1,2,3,4}, int status=200,
-                Cache::Policy policy={}) { return c.Put(key,std::move(bytes),status,policy,T); }
+                Cache::Policy policy={})
+{
+  const char* reason=nullptr;
+  const bool stored=c.Put(key,std::move(bytes),status,policy,T,&reason);
+  Check(reason && *reason);
+  Check(stored == (std::string(reason)=="stored"));
+  return stored;
+}
+static void Reason(Cache& c,const Cache::Key& key,const char* expected,
+                   Cache::Policy policy={},Cache::Bytes bytes={1,2,3,4},int status=200)
+{
+  const char* reason="stale-output";
+  const bool stored=c.Put(key,std::move(bytes),status,policy,T,&reason);
+  Check(reason && std::string(reason)==expected);
+  Check(stored == (std::string(expected)=="stored"));
+}
 int main()
 {
   size_t passed=0,failed=0;
@@ -90,6 +105,36 @@ int main()
     for(int id=0;id<12;++id)workers.emplace_back([&,id]{auto key=Key();key.url+=std::to_string(id);for(int i=0;i<100;++i){if(!Put(c,key))valid=false;auto bytes=c.Get(key,T);if(!bytes||*bytes!=Cache::Bytes({1,2,3,4}))valid=false;}});
     for(auto& worker:workers) worker.join();
     Check(valid);});
+  run("diagnostic success and optional output",[]{Cache a,b;Reason(a,Key(),"stored");Check(b.Put(Key(),{1,2,3,4},200,{},T));Check(*a.Get(Key(),T)==*b.Get(Key(),T));});
+  run("diagnostic unsupported HTTP status",[]{Cache c;Reason(c,Key(),"http-status-not-200-or-206",{},{1},404);});
+  run("diagnostic empty response",[]{Cache c;Reason(c,Key(),"empty-response",{},{});});
+  run("diagnostic entry bound",[]{Cache c(16,100,3);Reason(c,Key(),"entry-byte-limit");});
+  run("diagnostic total bound",[]{Cache c(16,3,10);Reason(c,Key(),"total-byte-limit");});
+  run("diagnostic disabled cache",[]{Cache c(0);Reason(c,Key(),"cache-disabled");});
+  run("diagnostic request Cache-Control",[]{Cache c;auto k=Key();k.headers["cache-control"]="no-store";Reason(c,k,"request-cache-control-no-store-or-no-cache");});
+  run("diagnostic request max-age",[]{Cache c;auto k=Key();k.headers["cache-control"]="max-age=bad";Reason(c,k,"request-max-age-zero-or-invalid");});
+  run("diagnostic request Pragma",[]{Cache c;auto k=Key();k.headers["pragma"]="no-cache";Reason(c,k,"request-pragma-no-cache");});
+  run("diagnostic request size",[]{Cache c;auto k=Key();k.url+=std::string(9000,'x');Reason(c,k,"request-context-too-large");});
+  run("diagnostic URL scheme",[]{Cache c;auto k=Key();k.url="file:///init";Reason(c,k,"request-url-not-http");});
+  run("diagnostic response Cache-Control",[]{Cache c;Cache::Policy p;p.control="no-store";Reason(c,Key(),"response-cache-control-no-store-or-no-cache",p);});
+  run("diagnostic response cookie",[]{Cache c;Cache::Policy p;p.setsCookie=true;Reason(c,Key(),"response-set-cookie",p);});
+  run("diagnostic response Vary",[]{Cache c;Cache::Policy p;p.vary="Accept-Encoding";Reason(c,Key(),"response-vary",p);});
+  run("diagnostic content encoding",[]{Cache c;Cache::Policy p;p.encoding="gzip";Reason(c,Key(),"response-content-encoding-not-identity",p);});
+  run("diagnostic partial response",[]{Cache c;Reason(c,Key(),"partial-response-without-range-request",{},{1},206);});
+  run("diagnostic invalid Content-Length",[]{Cache c;Cache::Policy p;p.length="4,4";Reason(c,Key(),"content-length-invalid",p);});
+  run("diagnostic mismatched Content-Length",[]{Cache c;Cache::Policy p;p.length="5";Reason(c,Key(),"content-length-mismatch",p);});
+  run("diagnostic VFS public requirement",[]{Cache c;auto k=Key();k.transport="kodi-vfs-cookiefree";Cache::Policy p;p.control="max-age=60";Reason(c,k,"vfs-public-directive-missing",p);});
+  run("diagnostic VFS freshness requirement",[]{Cache c;auto k=Key();k.transport="kodi-vfs-cookiefree";Cache::Policy p;p.control="public";Reason(c,k,"vfs-max-age-missing",p);});
+  run("diagnostic unsupported explicit expiry",[]{Cache c;Cache::Policy p;p.expires="HTTP date";Reason(c,Key(),"expires-without-max-age",p);});
+  run("diagnostic invalid Age",[]{Cache c;Cache::Policy p;p.control="max-age=60";p.age="bad";Reason(c,Key(),"response-age-invalid",p);});
+  run("diagnostic exhausted freshness",[]{Cache c;Cache::Policy p;p.control="max-age=5";p.age="5";Reason(c,Key(),"response-freshness-exhausted",p);});
+  run("diagnostic invalid max-age classification",[]{Cache c;Cache::Policy p;p.control="public, max-age=bad";Reason(c,Key(),"response-freshness-exhausted",p);Check(Cache::DescribePolicy(p).find("max_age=0")!=std::string::npos);});
+  run("diagnostic stale generation",[]{Cache c;c.Clear();Reason(c,Key(),"period-generation-changed");});
+  run("diagnostic reports first failure and every policy flag",[]{Cache c;auto k=Key();k.transport="kodi-vfs-cookiefree";Cache::Policy p;p.control="max-age=60";p.vary="Cookie";Reason(c,k,"response-vary",p);auto summary=Cache::DescribePolicy(p);Check(summary.find("public=0")!=std::string::npos);Check(summary.find("max_age=60")!=std::string::npos);Check(summary.find("vary=present")!=std::string::npos);});
+  run("diagnostic safe summary of absent headers",[]{Check(Cache::DescribePolicy({})=="cache_control=absent,public=0,no_store=0,no_cache=0,max_age=absent,age=absent,set_cookie=0,vary=absent,encoding=absent,content_length=absent,expires=absent");});
+  run("diagnostic safe summary of parsed fields",[]{Cache::Policy p;p.control="PUBLIC, max-age=60";p.age="3";p.length="1484";p.encoding="identity";p.expires="date";auto summary=Cache::DescribePolicy(p);Check(summary=="cache_control=present,public=1,no_store=0,no_cache=0,max_age=60,age=3,set_cookie=0,vary=absent,encoding=identity,content_length=1484,expires=present");});
+  run("diagnostic cannot leak arbitrary header values or inject log lines",[]{Cache::Policy p;p.control="private, no-store, no-cache, x-token=secret\r\nFORGED";p.age="secret";p.length="secret";p.encoding="secret";p.vary="secret";p.expires="secret";p.setsCookie=true;const auto summary=Cache::DescribePolicy(p);Check(summary.find("secret")==std::string::npos);Check(summary.find("FORGED")==std::string::npos);Check(summary.find_first_of("\r\n")==std::string::npos);Check(summary.find("no_store=1,no_cache=1")!=std::string::npos);});
+  run("diagnostic size bounded despite oversized headers",[]{Cache::Policy p;p.control=std::string(20000,'x');p.age=p.control;p.length=p.control;p.encoding=p.control;p.vary=p.control;p.expires=p.control;Check(Cache::DescribePolicy(p).size()<400);});
   std::cout<<passed<<'/'<<passed+failed<<" initialization-reuse cases passed\n";
   return failed?1:0;
 }

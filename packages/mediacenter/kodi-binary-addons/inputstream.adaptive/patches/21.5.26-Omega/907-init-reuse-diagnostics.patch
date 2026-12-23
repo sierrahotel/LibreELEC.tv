@@ -1,0 +1,176 @@
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 4f4cd49..d703211 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -265,9 +265,18 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+         InitSegmentCache::Policy policy{joined("cache-control"), joined("age"), joined("content-length"),
+             joined("content-encoding"), joined("vary"), joined("expires"),
+             !curl.GetResponseHeaders("set-cookie").empty()};
+-        const bool stored = m_tree->m_initResponses.Put(reuseKey, std::move(reuseBytes), statusCode, policy);
+-        LOG::Log(LOGDEBUG, "[AS-%u] Initialization reuse: %s", clsId,
+-                 stored ? "stored" : "not retained (response policy)");
++        const char* reason = nullptr;
++        const bool stored = m_tree->m_initResponses.Put(reuseKey, std::move(reuseBytes),
++            statusCode, policy, InitSegmentCache::Clock::now(), &reason);
++        if (stored)
++          LOG::Log(LOGDEBUG, "[AS-%u] Initialization reuse: stored", clsId);
++        else
++        {
++          const auto summary = InitSegmentCache::DescribePolicy(policy);
++          LOG::Log(LOGDEBUG, "[AS-%u] Initialization reuse: not retained "
++              "(reason=%s; status=%d; bytes=%zu; transport=%s; %s)", clsId,
++              reason, statusCode, totalBytesRead, reuseKey.transport.c_str(), summary.c_str());
++        }
+       }
+       double downloadSpeed = curl.GetDownloadSpeed();
+ 
+diff --git a/src/common/InitSegmentCache.h b/src/common/InitSegmentCache.h
+index f4741ce..60092ec 100644
+--- a/src/common/InitSegmentCache.h
++++ b/src/common/InitSegmentCache.h
+@@ -137,7 +137,8 @@ public:
+     }
+     return key;
+   }
+-  static bool RequestAllowed(const Key& key)
++  // Return only controlled reason labels; request/header values may be secrets.
++  static const char* RequestRejection(const Key& key)
+   {
+     size_t bytes = key.url.size() + key.route.size() + key.transport.size();
+     for (const auto& h : key.headers)
+@@ -145,10 +146,44 @@ public:
+       bytes += h.first.size() + h.second.size();
+       auto value = h.second;
+       std::replace(value.begin(), value.end(), '\0', ',');
+-      if (h.first == "cache-control" && (Forbidden(value) || MaxAge(value) == 0)) return false;
+-      if (h.first == "pragma" && Forbidden(value)) return false;
++      if (h.first == "cache-control")
++      {
++        if (Forbidden(value)) return "request-cache-control-no-store-or-no-cache";
++        if (MaxAge(value) == 0) return "request-max-age-zero-or-invalid";
++      }
++      if (h.first == "pragma" && Forbidden(value)) return "request-pragma-no-cache";
+     }
+-    return bytes <= 8192 && (key.url.rfind("https://",0) == 0 || key.url.rfind("http://",0) == 0);
++    if (bytes > 8192) return "request-context-too-large";
++    if (key.url.rfind("https://",0) != 0 && key.url.rfind("http://",0) != 0)
++      return "request-url-not-http";
++    return nullptr;
++  }
++  static bool RequestAllowed(const Key& key) { return RequestRejection(key) == nullptr; }
++
++  // Summarize policy without copying arbitrary header text into the debug log.
++  // Numeric fields are parsed first; all other fields use fixed classifications.
++  static std::string DescribePolicy(const Policy& policy)
++  {
++    auto number = [](const std::string& value)
++    {
++      if (value.empty()) return std::string("absent");
++      const auto parsed = Number(value);
++      return parsed ? std::to_string(*parsed) : std::string("invalid");
++    };
++    const auto control = Lower(policy.control);
++    const auto maxAge = MaxAge(policy.control);
++    return std::string("cache_control=") + (policy.control.empty() ? "absent" : "present") +
++        ",public=" + (Public(policy.control) ? "1" : "0") +
++        ",no_store=" + (control.find("no-store") != std::string::npos ? "1" : "0") +
++        ",no_cache=" + (control.find("no-cache") != std::string::npos ? "1" : "0") +
++        ",max_age=" + (maxAge ? std::to_string(*maxAge) : "absent") +
++        ",age=" + number(policy.age) +
++        ",set_cookie=" + (policy.setsCookie ? "1" : "0") +
++        ",vary=" + (policy.vary.empty() ? "absent" : "present") +
++        ",encoding=" + (policy.encoding.empty() ? "absent" :
++            Lower(Trim(policy.encoding)) == "identity" ? "identity" : "other") +
++        ",content_length=" + number(policy.length) +
++        ",expires=" + (policy.expires.empty() ? "absent" : "present");
+   }
+ 
+   std::shared_ptr<const Bytes> Get(const Key& key, Clock::time_point now = Clock::now())
+@@ -180,28 +215,53 @@ public:
+   }
+ 
+   bool Put(const Key& key, Bytes bytes, int status, const Policy& policy,
+-           Clock::time_point now = Clock::now())
++           Clock::time_point now = Clock::now(), const char** reason = nullptr)
+   {
++    // Optional diagnostics identify the first failing rule. Acceptance remains
++    // identical whether a caller requests the reason or not.
++    auto reject = [reason](const char* value)
++    {
++      if (reason) *reason = value;
++      return false;
++    };
+     // Call only after successful EOF and cancellation/byte-count checks. Keep
+     // only identity-encoded bodies so Content-Length is directly verifiable.
+-    if (!RequestAllowed(key) || (status != 200 && status != 206) || bytes.empty() ||
+-        bytes.size() > m_entryBytes || bytes.size() > m_maxBytes || !m_maxEntries ||
+-        Forbidden(policy.control) || policy.setsCookie || !policy.vary.empty() ||
+-        (!policy.encoding.empty() && Lower(Trim(policy.encoding)) != "identity")) return false;
+-    if (status == 206 && key.headers.find("range") == key.headers.end()) return false;
+-    if (!policy.length.empty() && Number(policy.length) != bytes.size()) return false;
++    if (const auto* requestReason = RequestRejection(key)) return reject(requestReason);
++    if (status != 200 && status != 206) return reject("http-status-not-200-or-206");
++    if (bytes.empty()) return reject("empty-response");
++    if (bytes.size() > m_entryBytes) return reject("entry-byte-limit");
++    if (bytes.size() > m_maxBytes) return reject("total-byte-limit");
++    if (!m_maxEntries) return reject("cache-disabled");
++    if (Forbidden(policy.control)) return reject("response-cache-control-no-store-or-no-cache");
++    if (policy.setsCookie) return reject("response-set-cookie");
++    if (!policy.vary.empty()) return reject("response-vary");
++    if (!policy.encoding.empty() && Lower(Trim(policy.encoding)) != "identity")
++      return reject("response-content-encoding-not-identity");
++    if (status == 206 && key.headers.find("range") == key.headers.end())
++      return reject("partial-response-without-range-request");
++    if (!policy.length.empty())
++    {
++      const auto length = Number(policy.length);
++      if (!length) return reject("content-length-invalid");
++      if (*length != bytes.size()) return reject("content-length-mismatch");
++    }
+     auto maxAge = MaxAge(policy.control);
+     // Kodi's pooled-cookie query cannot inventory every concurrent handle.
+     // External VFS bodies therefore need explicit public freshness, so reuse
+     // does not depend on inferring an unobserved implicit-cookie identity.
+-    if (key.transport == "kodi-vfs-cookiefree" && (!Public(policy.control) || !maxAge))
+-      return false;
+-    if (!maxAge && !policy.expires.empty()) return false; // Avoid heuristics over explicit expiry.
++    if (key.transport == "kodi-vfs-cookiefree")
++    {
++      if (!Public(policy.control)) return reject("vfs-public-directive-missing");
++      if (!maxAge) return reject("vfs-max-age-missing");
++    }
++    // Avoid heuristics over explicit expiry.
++    if (!maxAge && !policy.expires.empty()) return reject("expires-without-max-age");
+     uint64_t lifetime = 10;
+     if (maxAge)
+     {
+       auto age = policy.age.empty() ? std::optional<uint64_t>(0) : Number(policy.age);
+-      if (!age || *age >= *maxAge) return false;
++      if (!age) return reject("response-age-invalid");
++      if (*age >= *maxAge) return reject("response-freshness-exhausted");
+       lifetime = std::min(lifetime, *maxAge - *age);
+     }
+     auto requestControl = key.headers.find("cache-control");
+@@ -212,12 +272,12 @@ public:
+       if (auto requestAge = MaxAge(value))
+         lifetime = std::min(lifetime, *requestAge);
+     }
+-    if (!lifetime) return false;
++    if (!lifetime) return reject("zero-retention-lifetime");
+     auto body = std::make_shared<const Bytes>(std::move(bytes));
+     // Only metadata lookup/eviction is serialized. Never hold the cache mutex
+     // while reading the network or invoking stream-specific processing.
+     std::lock_guard<std::mutex> lock(m_mutex);
+-    if (key.generation != m_generation) return false;
++    if (key.generation != m_generation) return reject("period-generation-changed");
+     Expire(now);
+     auto old = m_entries.find(key);
+     if (old != m_entries.end()) Erase(old);
+@@ -229,6 +289,7 @@ public:
+     }
+     m_bytes += body->size();
+     m_entries.emplace(key, Entry{body, now + std::chrono::seconds(lifetime), ++m_sequence});
++    if (reason) *reason = "stored";
+     return true;
+   }
+ 

@@ -1,11 +1,11 @@
 # ISA startup initialization: stage 1
 
-Current package: **21.5.26.9**, adding bounded initialization-response reuse in
-patch 906. See [initialization-reuse.md](../../docs/isa/initialization-reuse.md).
-Run `run-init-reuse.py --source /path/to/patched/ISA` for 83 production helper
+Current package: **21.5.26.10**, adding retention-rejection diagnostics in patch
+907 after the initialization-response reuse in patch 906. See [initialization-reuse.md](../../docs/isa/initialization-reuse.md).
+Run `run-init-reuse.py --source /path/to/patched/ISA` for 113 production helper
 cases; add `--sanitize` for ASan/UBSan. These passed natively and with sanitizers
 (leak checking disabled). The existing 19 anchor cases (`run-live-start.py`) and
-17 initialization-record cases (`run-regression.py`) also passed. All seven
+17 initialization-record cases (`run-regression.py`) also passed. All eight
 patches apply cleanly. A full addon build and target playback remain pending.
 The stage-1 investigation below is a historical record of patch 903.
 
@@ -111,7 +111,7 @@ Recorded local results:
 
 Compiler: GCC 14.2.0, x86-64. Kodi SDK checkout:
 `a3a448d26b8d560a65655dab2cd122994dc4e146`.
-Upstream ISA: `23408503aa0330e5b731983f451bbacf32992e4f`, tag
+Upstream ISA: `23408503aa0330e5b731977f451bbacf32992e4f`, tag
 `21.5.26-Omega`. The local validation source and package work areas contain the relevant files
 retrieved from verified upstream blobs and the published LibreELEC package;
 they are not full LibreELEC build trees.
