@@ -1,19 +1,23 @@
 # ISA startup initialization: stage 1
 
-Current package: **21.5.26.10**, adding retention-rejection diagnostics in patch
-907 after the initialization-response reuse in patch 906. See [initialization-reuse.md](../../docs/isa/initialization-reuse.md).
-Run `run-init-reuse.py --source /path/to/patched/ISA` for 113 production helper
-cases; add `--sanitize` for ASan/UBSan. These passed natively and with sanitizers
-(leak checking disabled). The existing 19 anchor cases (`run-live-start.py`) and
-17 initialization-record cases (`run-regression.py`) also passed. All eight
-patches apply cleanly. A full addon build and target playback remain pending.
+Current package: **21.5.26.11**. It removes the byte-cache trial and its diagnostics
+and replaces patch 906 with `906-dash-startup-downloads.patch`. See
+[startup-concurrency.md](../../docs/isa/startup-concurrency.md).
+
+`run-startup-download.py --source /path/to/patched/ISA` runs 33 cases against the
+production window/pipe and LoopbackTransfer, including real local HTTP overlap,
+exact origin request counts and cancellation. These passed natively and with
+ASan/UBSan (`--sanitize`, leak checking disabled). Existing 19 anchor and 17
+initialization-record cases also passed. Four edited production components
+compile to native objects using actual Kodi/ISA/Bento4 headers. The seven-patch
+stack applies cleanly. Full target addon build and playback timing remain pending.
 The stage-1 investigation below is a historical record of patch 903.
 
 Status: source changes prepared for 21.5.26.7 and tested natively. Raspberry Pi
 build and playback validation remain pending.
 
 The [ISA developer guide](../../docs/isa/README.md) covers the wider architecture,
-interfaces, routing, threading and the initialization-response reuse implementation.
+interfaces, routing, threading and the startup concurrency implementation.
 
 ## Repository ownership
 

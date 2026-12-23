@@ -51,28 +51,29 @@ downloaded initialization bytes and segment buffers.
 | Adaptive stream segment buffers | Bytes being downloaded/read for a stream | One `AdaptiveStream` |
 | `CAdaptiveByteStream` | Access to its adaptive stream | One adapter; no independent shared body cache |
 | `AP4_File` and sample reader | Parsed container/track/sample state | One `CStream` |
-| `InitSegmentCache` | Completed raw DASH initialization responses | One playback tree; cleared on period initialization, 16 entries / 2 MiB / 10 seconds |
+| `StartupWindow<CStream>` / `StartupDownload` | Original response bytes awaiting one probe consumer | At most two jobs per initialization pass; 256 KiB queued per job, with backpressure |
 | Period protection records | Metadata and representation reference counts | One period |
 | Internal cookie resources | Cookie state when that configuration is enabled | ISA resource component |
 | Kodi/libcurl connection reuse | Transport/session state | Transport-dependent |
 | `LoopbackTransfer` buffer | Response bytes for one local-relay request | One transfer |
 
 Connection reuse avoids connection setup; it does not eliminate a subsequent
-GET. The inspected `CUrl::Open` VFS path uses `ADDON_READ_NO_CACHE`. Patch 906
-adds a separate [initialization-response cache](initialization-reuse.md) before
-that path, shared by temporary probes and playback streams.
+GET. The inspected `CUrl::Open` VFS path uses `ADDON_READ_NO_CACHE`. Revision
+11 removes the revision-9/10 initialization-body cache. The replacement
+[startup window](startup-concurrency.md) overlaps independent original requests;
+it never satisfies a later request from a previous response.
 
 `AdaptiveStream::DownloadImpl` can fill a caller vector or pass bytes through
-`AdaptiveTree::OnDataArrived` into segment storage. Format-specific processing
-can happen on the latter path. Reuse stores the original response bytes before
-that processing; every hit invokes normal per-stream processing again. Cache
-hits skip network-speed measurements. No extra worker or fetch pool is added.
+`AdaptiveTree::OnDataArrived` into segment storage. Original startup responses
+use that same processing and notifications. The temporary probe and later
+playback reader retain separate downloads and parser state.
 
 ## Execution contexts
 
 | Context | Creation/behavior | Maintenance consequence |
 | --- | --- | --- |
 | Kodi callbacks | Supplied by Kodi | Do not assume every callback has exclusive session access |
+| Startup HTTP job | Created for an eligible original DASH metadata-probe request | At most two in the window; parsing/CDM stays on the session thread; joined when the probe is released |
 | Adaptive stream worker | Created when an adaptive stream starts | Per stream, including temporary probes; more than one can exist |
 | Sample-reader async operation | `std::async(std::launch::async, ...)` | Separate from HTTP worker; owner waits before resetting its state |
 | Manifest updater | Tree worker when periodic updates apply | Protect timeline mutations and stop it before destroying parser state |
@@ -82,7 +83,7 @@ hits skip network-speed measurements. No extra worker or fetch pool is added.
 
 This table is an ownership map, not a fixed OS thread-count promise. Kodi,
 platform libraries and the CDM can add their own execution contexts. Limiting a
-future startup fetch pool to two jobs does not impose a two-thread limit on ISA.
+startup fetch window to two jobs does not impose a two-thread limit on ISA.
 
 In this deployment, ISA runs on the Raspberry Pi 4 clients; the Intel i3 broker
 and the Pi 3B+ SOCKS host have independent scheduling and resource limits.

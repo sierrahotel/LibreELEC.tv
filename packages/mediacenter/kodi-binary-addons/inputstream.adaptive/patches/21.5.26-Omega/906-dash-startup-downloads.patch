@@ -1,0 +1,644 @@
+diff --git a/src/Session.cpp b/src/Session.cpp
+index 0a2307f..a8b0cb3 100644
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -417,6 +417,35 @@ bool CSession::InitializeDRM(bool addDefaultKID /* = false */)
+ 
+     std::string_view licenseType = CSrvBroker::GetKodiProps().GetLicenseType();
+ 
++    // Plan original HTTP requests on the session thread. A two-probe window
++    // overlaps transport only; manifest/chooser, container and CDM operations
++    // stay on this thread. Completed but unconsumed responses occupy a slot.
++    std::vector<StartupWindow<CStream>::Plan> startupPlans;
++    if (m_adaptiveTree->GetTreeType() == TreeType::DASH &&
++        CSrvBroker::GetKodiProps().GetLicenseData().empty() && licenseType != DRM::KS_CLEARKEY)
++    {
++      std::lock_guard<AdaptiveTree::TreeUpdateThread> lock(m_adaptiveTree->GetTreeUpdMutex());
++      const auto& records = m_adaptiveTree->m_currentPeriod->GetPSSHSets();
++      for (size_t ses = 1; ses < m_cdmSessions.size(); ++ses)
++      {
++        const auto& record = records[ses];
++        auto* adp = record.adaptation_set_;
++        if (m_cdmSessions[ses].m_cencSingleSampleDecrypter || !adp ||
++            adp->GetStreamType() == StreamType::NOTYPE || !record.pssh_.empty() ||
++            !record.m_licenseUrl.empty()) continue;
++        auto* rep = m_reprChooser->GetRepresentation(adp);
++        if (rep && rep->GetContainerType() == ContainerType::MP4 && rep->HasInitSegment() &&
++            rep->HasSegmentTemplate() && !rep->Timeline().IsEmpty())
++          startupPlans.emplace_back(ses, [this, adp, rep]() -> std::unique_ptr<CStream>
++          {
++            auto probe = std::make_unique<CStream>(m_adaptiveTree, adp, rep);
++            if (!probe->m_adStream.PrefetchInitialization()) return {};
++            return probe;
++          });
++      }
++    }
++    StartupWindow<CStream> startupProbes(std::move(startupPlans), &m_playbackStopping);
++
+     // cdmSession 0 is reserved for unencrypted streams
+     for (size_t ses{1}; ses < m_cdmSessions.size(); ++ses)
+     {
+@@ -512,8 +541,11 @@ bool CSession::InitializeDRM(bool addDefaultKID /* = false */)
+         {
+           // Try extract the PSSH/KID from the stream
+           // only if clearkeys are not used (use case e.g. Widevine manifest tested with ClearKey DRM)
+-          if (!ExtractStreamProtectionData(sessionPsshset, initData, m_adaptiveTree->m_supportedKeySystems))
++          CStream* probe = startupProbes.Get(ses);
++          if (!ExtractStreamProtectionData(sessionPsshset, initData,
++                                           m_adaptiveTree->m_supportedKeySystems, probe))
+             LOG::Log(LOGERROR, "License data: Cannot extract PSSH/KID data from the stream");
++          startupProbes.Complete(ses);
+         }
+       }
+ 
+@@ -1565,15 +1597,20 @@ bool CSession::SeekChapter(int ch)
+ 
+ bool CSession::ExtractStreamProtectionData(PLAYLIST::CPeriod::PSSHSet& sessionPsshset,
+                                            std::vector<uint8_t>& initData,
+-                                           std::vector<std::string_view> keySystems)
++                                           std::vector<std::string_view> keySystems,
++                                           CStream* preparedStream)
+ {
+   // Some manifests omit metadata needed to initialize the platform CDM. Probe
+   // the adaptation set's chosen representation through the normal stream/parser
+   // path; the result is metadata, not a persistent playback stream.
+-  auto initialRepr = m_reprChooser->GetRepresentation(sessionPsshset.adaptation_set_);
+-
+-  CStream stream{m_adaptiveTree, sessionPsshset.adaptation_set_, initialRepr};
+-
++  std::unique_ptr<CStream> serialStream;
++  if (!preparedStream)
++  {
++    auto* initialRepr = m_reprChooser->GetRepresentation(sessionPsshset.adaptation_set_);
++    serialStream = std::make_unique<CStream>(m_adaptiveTree, sessionPsshset.adaptation_set_, initialRepr);
++    preparedStream = serialStream.get();
++  }
++  CStream& stream = *preparedStream;
+   stream.m_isEnabled = true;
+   stream.m_adStream.start_stream();
+   stream.SetAdByteStream(std::make_unique<CAdaptiveByteStream>(&stream.m_adStream));
+diff --git a/src/Session.h b/src/Session.h
+index 0abd1b7..0b786ca 100644
+--- a/src/Session.h
++++ b/src/Session.h
+@@ -353,7 +353,8 @@ protected:
+ 
+   bool ExtractStreamProtectionData(PLAYLIST::CPeriod::PSSHSet& sessionPsshset,
+                                    std::vector<uint8_t>& initData,
+-                                   std::vector<std::string_view> keySystems);
++                                   std::vector<std::string_view> keySystems,
++                                   CStream* preparedStream = nullptr);
+ 
+ private:
+   std::atomic<bool> m_playbackStopping{false};
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 4a4e584..5571b2e 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -25,6 +25,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <exception>
+ #include <iostream>
+ 
+ #include <bento4/Ap4.h>
+@@ -70,6 +71,8 @@ AdaptiveStream::AdaptiveStream(AdaptiveTree* tree,
+ 
+ AdaptiveStream::~AdaptiveStream()
+ {
++  // Join HTTP-only work before releasing stream/playlist state.
++  m_startupInit.reset();
+   Stop();
+   DisposeWorker();
+   clear();
+@@ -102,6 +105,78 @@ void adaptive::AdaptiveStream::DeallocateSegmentBuffers()
+   }
+ }
+ 
++bool AdaptiveStream::PrefetchInitialization()
++{
++  // Only explicit MP4 init requests with an existing DASH template timeline are
++  // planned ahead. SIDX generation and other formats keep the serial path.
++  if (m_startupInit || m_tree->GetTreeType() != TreeType::DASH || m_tree->IsStopping() ||
++      CSrvBroker::GetKodiProps().GetConfig().internalCookies) return false;
++  StartupDownload::Request request;
++  {
++    std::lock_guard<AdaptiveTree::TreeUpdateThread> lock(m_tree->GetTreeUpdMutex());
++    if (!current_rep_->HasInitSegment() || !current_rep_->HasSegmentTemplate() ||
++        current_rep_->Timeline().IsEmpty() || current_rep_->GetContainerType() != ContainerType::MP4)
++      return false;
++    DownloadInfo info;
++    if (!PrepareDownload(current_rep_, *current_rep_->GetInitSegment(), info)) return false;
++    request = {info.m_url, m_streamHeaders, CSrvBroker::GetKodiProps().GetBrokerRoute()};
++    request.headers.insert(info.m_addHeaders.begin(), info.m_addHeaders.end());
++    URL::AppendParameters(request.url, m_streamParams);
++  }
++  if (request.url.rfind("http://", 0) != 0 && request.url.rfind("https://", 0) != 0)
++    return false;
++#ifndef INPUTSTREAM_TEST_BUILD
++  // Preserve ordering for known implicit-cookie workflows. Explicit headers
++  // are captured in the original request context and are never logged here.
++  std::string cookies;
++  kodi::vfs::GetCookies(request.url, cookies);
++  if (!cookies.empty()) return false;
++#endif
++  const auto* stopping = m_tree->GetPlaybackStopFlag();
++  const auto id = clsId;
++  LOG::Log(LOGDEBUG, "[AS-%u] Startup init: queued original request", id);
++  try
++  {
++    m_startupInit = std::make_unique<StartupDownload>(std::move(request), stopping,
++        [stopping, id](StartupDownload& transfer) -> StartupDownload::Result
++        {
++          LOG::Log(LOGDEBUG, "[AS-%u] Startup init: network started", id);
++          const auto& context = transfer.Context();
++          CURL::CUrl curl{context.url, stopping, &transfer.Cancellation(), &context.route};
++          curl.AddHeaders(context.headers);
++          const int status = curl.Open(true);
++          if (status == -1 || status >= 400 || transfer.Stopped())
++          {
++            LOG::Log(LOGDEBUG, "[AS-%u] Startup init: open failed or cancelled (HTTP %d)", id, status);
++            return {};
++          }
++          const bool chunked = curl.IsChunked();
++          for (;;)
++          {
++            std::vector<uint8_t> bytes(StartupDownload::CHUNK_BYTES);
++            size_t count = 0;
++            const auto read = curl.ReadChunk(bytes.data(), bytes.size(), count);
++            if (transfer.Stopped() || read == CURL::ReadStatus::ERROR) return {};
++            if (read == CURL::ReadStatus::IS_EOF)
++            {
++              const bool complete = curl.GetTotalByteRead() != 0;
++              LOG::Log(LOGDEBUG, "[AS-%u] Startup init: network %s (%zu bytes, HTTP %d)",
++                       id, complete ? "complete" : "empty", curl.GetTotalByteRead(), status);
++              return {complete, curl.GetDownloadSpeed()};
++            }
++            bytes.resize(count);
++            if (!transfer.Publish(std::move(bytes), !chunked && curl.IsEOF())) return {};
++          }
++        });
++  }
++  catch (const std::exception&)
++  {
++    LOG::Log(LOGDEBUG, "[AS-%u] Startup init: worker unavailable, using serial request", id);
++    return false;
++  }
++  return true;
++}
++
+ bool adaptive::AdaptiveStream::Download(const DownloadInfo& downloadInfo,
+                                         std::vector<uint8_t>& data)
+ {
+@@ -122,8 +197,8 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+                                             std::vector<uint8_t>* downloadData)
+ {
+   // One HTTP response feeds either a caller-owned byte vector or this stream's
+-  // segment buffer. OnDataArrived may process bytes before buffering them, so a
+-  // future init-resource cache must distinguish HTTP bytes from processed data.
++  // segment buffer. Startup handoff delivers one original response through the
++  // same per-stream processing; no bytes survive for a subsequent request.
+   if (downloadInfo.m_url.empty() || m_tree->IsStopping())
+     return false;
+ 
+@@ -136,6 +211,43 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+   // Append stream parameters
+   URL::AppendParameters(url, m_streamParams);
+ 
++  auto consume = [&](const uint8_t* data, size_t size, bool last)
++  {
++    if (m_tree->IsStopping()) return false;
++    if (downloadData)
++      downloadData->insert(downloadData->end(), data, data + size);
++    else
++    {
++      {
++        std::lock_guard<std::mutex> lock(thread_data_->mutex_rw_);
++        if (state_ == STOPPED || m_tree->IsStopping()) return false;
++        auto& buffer = downloadInfo.m_segmentBuffer->buffer;
++        m_tree->OnDataArrived(downloadInfo.m_segmentBuffer->segment_number,
++            downloadInfo.m_segmentBuffer->segment.pssh_set_, m_decrypterIv,
++            data, size, buffer, buffer.size(), last);
++      }
++      thread_data_->signal_rw_.notify_all();
++    }
++    return true;
++  };
++  if (m_startupInit)
++  {
++    auto original = std::move(m_startupInit); // The handoff can be claimed only once.
++    if (!downloadData && downloadInfo.m_segmentBuffer &&
++        downloadInfo.m_segmentBuffer->segment.IsInitialization() &&
++        original->Context() == StartupDownload::Request{url, headers, CSrvBroker::GetKodiProps().GetBrokerRoute()})
++    {
++      const bool complete = original->Consume(consume, [this] { return m_tree->IsStopping(); });
++      if (complete && original->Bytes() > 512 * 1024)
++        m_tree->GetRepChooser()->SetDownloadSpeed(original->Speed());
++      LOG::Log(LOGDEBUG, "[AS-%u] Startup init: original response %s (%zu bytes)", clsId,
++               complete ? "delivered" : "failed or cancelled", original->Bytes());
++      return complete;
++    }
++    LOG::Log(LOGDEBUG, "[AS-%u] Startup init: request changed, discarding planned transfer", clsId);
++    // Snapshot no longer matches: cancel/join before starting the replacement.
++  }
++
+   const auto* stopping =
+       m_tree->GetTreeType() == TreeType::DASH ? m_tree->GetPlaybackStopFlag() : nullptr;
+   CURL::CUrl curl{url, stopping};
+@@ -166,32 +278,9 @@ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+ 
+       if (downloadStatus == CURL::ReadStatus::CHUNK_READ)
+       {
+-        if (downloadData) // Write the data in to the string
+-        {
+-          downloadData->insert(downloadData->end(), bufferData.begin(), bufferData.begin() + bytesRead);
+-        }
+-        else // Write the data to the segment buffer
+-        {
+-          // We only set lastChunk to true in the case of non-chunked transfers, the
+-          // current structure does not allow for knowing the file has finished for
+-          // chunked transfers here - IsEOF() will return true while doing chunked transfers
+-          bool isLastChunk = !isChunked && curl.IsEOF();
+-          {
+-            std::lock_guard<std::mutex> lckrw(thread_data_->mutex_rw_);
+-
+-            // The status can be changed after waiting for the lock_guard e.g. video seek/stop
+-            if (state_ == STOPPED)
+-              break;
+-
+-            std::vector<uint8_t>& segmentBuffer = downloadInfo.m_segmentBuffer->buffer;
+-
+-            m_tree->OnDataArrived(downloadInfo.m_segmentBuffer->segment_number,
+-                                  downloadInfo.m_segmentBuffer->segment.pssh_set_, m_decrypterIv,
+-                                  bufferData.data(), bytesRead, segmentBuffer, segmentBuffer.size(),
+-                                  isLastChunk);
+-          }
+-          thread_data_->signal_rw_.notify_all();
+-        }
++        // Preserve the transport's existing final-chunk convention.
++        if (!consume(bufferData.data(), bytesRead, !isChunked && curl.IsEOF()))
++          break;
+       }
+     }
+ 
+@@ -1452,6 +1541,7 @@ bool AdaptiveStream::GenerateSidxSegments(PLAYLIST::CRepresentation* rep)
+ 
+ void AdaptiveStream::Stop()
+ {
++  if (m_startupInit) m_startupInit->Cancel();
+   if (thread_data_)
+   {
+     thread_data_->Stop();
+diff --git a/src/common/AdaptiveStream.h b/src/common/AdaptiveStream.h
+index 659dc12..93debcb 100644
+--- a/src/common/AdaptiveStream.h
++++ b/src/common/AdaptiveStream.h
+@@ -10,6 +10,7 @@
+ 
+ #include "AdaptiveUtils.h"
+ #include "Segment.h"
++#include "StartupDownload.h"
+ #include "samplereader/SampleReader.h"
+ 
+ #include <atomic>
+@@ -64,6 +65,8 @@ enum class EVENT_TYPE
+     virtual ~AdaptiveStream();
+     void set_observer(AdaptiveStreamObserver *observer){ observer_ = observer; };
+     void Reset();
++    // Snapshot and start one original DASH init request on the startup window.
++    bool PrefetchInitialization();
+     bool start_stream(const uint64_t startPts = 0);
+     /*!
+      * \brief Disable current representation, wait the current download is finished and stop downloads.
+@@ -267,6 +270,8 @@ enum class EVENT_TYPE
+     };
+     THREADDATA *thread_data_;
+ 
++    std::unique_ptr<StartupDownload> m_startupInit;
++
+     AdaptiveTree* m_tree;
+     AdaptiveStreamObserver *observer_;
+     // Active configuration
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+index 1bc48b2..d0b8fb9 100644
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -43,6 +43,7 @@ set(HEADERS
+   Period.h
+   Representation.h
+   ReprSelector.h
++  StartupDownload.h
+   Segment.h
+   SegmentBase.h
+   SegmentList.h
+diff --git a/src/common/StartupDownload.h b/src/common/StartupDownload.h
+new file mode 100644
+index 0000000..44823a5
+--- /dev/null
++++ b/src/common/StartupDownload.h
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace adaptive
++{
++// A single original request, not a cache. The startup window owns at most two
++// of these jobs. Workers see immutable HTTP context and never playlist/CDM state.
++class StartupDownload
++{
++public:
++  struct Request
++  {
++    std::string url;
++    std::map<std::string, std::string> headers;
++    std::string route;
++    bool operator==(const Request& other) const
++    {
++      return url == other.url && headers == other.headers && route == other.route;
++    }
++  };
++  struct Result { bool success{false}; double speed{0}; };
++  using Work = std::function<Result(StartupDownload&)>;
++  static constexpr size_t CHUNK_BYTES = 32 * 1024;
++  static constexpr size_t BUFFER_BYTES = 256 * 1024;
++
++  StartupDownload(Request request, const std::atomic<bool>* stopping, Work work)
++    : m_request(std::move(request)), m_stopping(stopping),
++      m_thread([this, work = std::move(work)]
++      {
++        Result result;
++        try { if (!Stopped()) result = work(*this); }
++        catch (...) { result.success = false; } // Report transfer failure to the original consumer.
++        {
++          std::lock_guard<std::mutex> lock(m_mutex);
++          m_result = result;
++          m_done = true;
++        }
++        m_changed.notify_all();
++      }) {}
++  ~StartupDownload()
++  {
++    Cancel();
++    if (m_thread.joinable()) m_thread.join();
++  }
++  StartupDownload(const StartupDownload&) = delete;
++  StartupDownload& operator=(const StartupDownload&) = delete;
++
++  const Request& Context() const { return m_request; }
++  const std::atomic<bool>& Cancellation() const { return m_cancelled; }
++  bool Stopped() const { return m_cancelled || (m_stopping && m_stopping->load()); }
++  void Cancel() { m_cancelled = true; m_changed.notify_all(); }
++
++  bool Publish(std::vector<uint8_t> bytes, bool last)
++  {
++    if (bytes.empty() || bytes.size() > CHUNK_BYTES) return false;
++    std::unique_lock<std::mutex> lock(m_mutex);
++    while (!Stopped() && m_buffered + bytes.size() > BUFFER_BYTES)
++      m_changed.wait_for(lock, std::chrono::milliseconds(25));
++    if (Stopped()) return false;
++    m_buffered += bytes.size();
++    m_bytes += bytes.size();
++    m_chunks.push_back({std::move(bytes), last});
++    m_changed.notify_all();
++    return true;
++  }
++
++  // Consume exactly once, outside the pipe mutex, through normal stream logic.
++  // A failed/partial response is never retried onto an already filled buffer.
++  template<class Sink, class StoppedPredicate>
++  bool Consume(Sink&& sink, StoppedPredicate&& stopped)
++  {
++    if (m_claimed.exchange(true)) return false;
++    for (;;)
++    {
++      Chunk chunk;
++      {
++        std::unique_lock<std::mutex> lock(m_mutex);
++        while (m_chunks.empty() && !m_done && !Stopped() && !stopped())
++          m_changed.wait_for(lock, std::chrono::milliseconds(25));
++        if (Stopped() || stopped()) { Cancel(); return false; }
++        if (m_chunks.empty()) return m_result.success;
++        chunk = std::move(m_chunks.front());
++        m_chunks.pop_front();
++        m_buffered -= chunk.bytes.size();
++        m_changed.notify_all();
++      }
++      if (!sink(chunk.bytes.data(), chunk.bytes.size(), chunk.last))
++      { Cancel(); return false; }
++    }
++  }
++  size_t Bytes() const { std::lock_guard<std::mutex> lock(m_mutex); return m_bytes; }
++  double Speed() const { std::lock_guard<std::mutex> lock(m_mutex); return m_result.speed; }
++  size_t Buffered() const { std::lock_guard<std::mutex> lock(m_mutex); return m_buffered; }
++
++private:
++  struct Chunk { std::vector<uint8_t> bytes; bool last{false}; };
++  const Request m_request;
++  const std::atomic<bool>* m_stopping;
++  std::atomic<bool> m_cancelled{false}, m_claimed{false};
++  mutable std::mutex m_mutex;
++  std::condition_variable m_changed;
++  std::deque<Chunk> m_chunks;
++  size_t m_buffered{0}, m_bytes{0};
++  bool m_done{false};
++  Result m_result;
++  std::thread m_thread; // Last: all state must exist before the worker starts.
++};
++// Retain at most two original requests, including completed responses awaiting
++// their consumers. Planning/refill/destruction run only on the session thread.
++template<class Probe>
++class StartupWindow
++{
++public:
++  using Plan = std::pair<size_t, std::function<std::unique_ptr<Probe>()>>;
++  StartupWindow(std::vector<Plan> plans, const std::atomic<bool>* stopping)
++    : m_plans(std::move(plans)), m_stopping(stopping)
++  {
++    if (m_plans.size() < 2) m_plans.clear();
++    Fill();
++  }
++  Probe* Get(size_t identity) const
++  {
++    const auto it = m_active.find(identity);
++    return it == m_active.end() ? nullptr : it->second.get();
++  }
++  void Complete(size_t identity) { m_active.erase(identity); Fill(); }
++  size_t Active() const { return m_active.size(); }
++
++private:
++  void Fill()
++  {
++    while (m_active.size() < 2 && m_next < m_plans.size() &&
++           (!m_stopping || !m_stopping->load()))
++    {
++      auto& plan = m_plans[m_next++];
++      // A duplicate identity cannot replace a live job and briefly create a
++      // third worker. Session planning normally provides unique record indices.
++      if (m_active.count(plan.first)) continue;
++      if (auto probe = plan.second()) m_active.emplace(plan.first, std::move(probe));
++    }
++  }
++  std::vector<Plan> m_plans;
++  const std::atomic<bool>* m_stopping;
++  size_t m_next{0};
++  std::map<size_t, std::unique_ptr<Probe>> m_active;
++};
++} // namespace adaptive
+diff --git a/src/utils/CurlUtils.cpp b/src/utils/CurlUtils.cpp
+index dbc8d8a..27528af 100644
+--- a/src/utils/CurlUtils.cpp
++++ b/src/utils/CurlUtils.cpp
+@@ -186,7 +186,9 @@ void StoreCookies(std::string_view url, const std::vector<std::string>& cookiesS
+ }
+ } // unnamed namespace
+ 
+-UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping)
++UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping,
++                       const std::atomic<bool>* cancelled, const std::string* brokerRoute)
++  : m_stopping(stopping), m_cancelled(cancelled)
+ {
+   if (m_file.CURLCreate(url.data()))
+   {
+@@ -197,15 +199,15 @@ UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping)
+     if (stopping && !kodiProps.GetConfig().internalCookies && LoopbackTransfer::Supports(url))
+     {
+ #ifndef INPUTSTREAM_TEST_BUILD
+-      m_loopback = std::make_unique<LoopbackTransfer>(url, *stopping, kodi::network::GetUserAgent());
++      m_loopback = std::make_unique<LoopbackTransfer>(url, *stopping, kodi::network::GetUserAgent(), cancelled);
+ #else
+-      m_loopback = std::make_unique<LoopbackTransfer>(url, *stopping);
++      m_loopback = std::make_unique<LoopbackTransfer>(url, *stopping, std::string{}, cancelled);
+ #endif
+     }
+ 
+-    const auto& brokerRoute = kodiProps.GetBrokerRoute();
+-    if (!brokerRoute.empty())
+-      m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "broker-routing", brokerRoute.c_str());
++    const auto& route = brokerRoute ? *brokerRoute : kodiProps.GetBrokerRoute();
++    if (!route.empty())
++      m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "broker-routing", route.c_str());
+ 
+     // Default curl options
+     m_file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "seekable", "0");
+@@ -240,6 +242,7 @@ UTILS::CURL::CUrl::~CUrl()
+ 
+ int UTILS::CURL::CUrl::Open(bool isMediaStream /* = false */)
+ {
++  if (Cancelled()) return -1;
+   if (m_loopback)
+   {
+     const int status = m_loopback->Open();
+@@ -264,6 +267,7 @@ int UTILS::CURL::CUrl::Open(bool isMediaStream /* = false */)
+     return -1;
+   }
+ 
++  if (Cancelled()) return -1;
+   // Get HTTP response status line (e.g. "HTTP/1.1 200 OK")
+   std::string statusLine = m_file.GetPropertyValue(ADDON_FILE_PROPERTY_RESPONSE_PROTOCOL, "");
+   if (!statusLine.empty())
+@@ -333,6 +337,7 @@ ReadStatus UTILS::CURL::CUrl::Read(std::string& data, size_t chunkBufferSize /*
+ 
+ ReadStatus UTILS::CURL::CUrl::ReadChunk(void* buffer, size_t bufferSize, size_t& bytesRead)
+ {
++  if (Cancelled()) return ReadStatus::ERROR;
+   if (m_loopback)
+   {
+     bytesRead = m_loopback->Read(buffer, bufferSize);
+@@ -344,7 +349,7 @@ ReadStatus UTILS::CURL::CUrl::ReadChunk(void* buffer, size_t bufferSize, size_t&
+     return ReadStatus::CHUNK_READ;
+   }
+   ssize_t ret = m_file.Read(buffer, bufferSize);
+-  if (ret == -1)
++  if (ret == -1 || Cancelled())
+     return ReadStatus::ERROR;
+   else if (ret == 0)
+     return ReadStatus::IS_EOF;
+diff --git a/src/utils/CurlUtils.h b/src/utils/CurlUtils.h
+index eb03fec..ef80ee9 100644
+--- a/src/utils/CurlUtils.h
++++ b/src/utils/CurlUtils.h
+@@ -44,7 +44,8 @@ public:
+   * \brief Create CUrl.
+   * \param url The url of the file to download
+   */
+-  CUrl(std::string_view url, const std::atomic<bool>* stopping = nullptr);
++  CUrl(std::string_view url, const std::atomic<bool>* stopping = nullptr,
++       const std::atomic<bool>* cancelled = nullptr, const std::string* brokerRoute = nullptr);
+ 
+  /*!
+   * \brief Create CUrl for POST request, if the data are empty, GET will be performed.
+@@ -117,6 +118,12 @@ public:
+   bool IsEOF();
+ 
+ private:
++  bool Cancelled() const
++  {
++    return (m_stopping && m_stopping->load()) || (m_cancelled && m_cancelled->load());
++  }
++  const std::atomic<bool>* m_stopping{nullptr};
++  const std::atomic<bool>* m_cancelled{nullptr};
+   // Optional cancellable local-relay transfer. Each CUrl owns one request;
+   // connection reuse, cookies and stream buffers are separate from body caching.
+   std::unique_ptr<LoopbackTransfer> m_loopback;
+diff --git a/src/utils/LoopbackTransfer.cpp b/src/utils/LoopbackTransfer.cpp
+index 370d706..f2bf996 100644
+--- a/src/utils/LoopbackTransfer.cpp
++++ b/src/utils/LoopbackTransfer.cpp
+@@ -44,8 +44,8 @@ bool LoopbackTransfer::Supports(std::string_view url)
+ 
+ LoopbackTransfer::LoopbackTransfer(std::string_view url,
+                                    const std::atomic<bool>& stopping,
+-                                   std::string userAgent)
+-  : m_stopping(stopping), m_url(url), m_userAgent(std::move(userAgent))
++                                   std::string userAgent, const std::atomic<bool>* cancelled)
++  : m_stopping(stopping), m_cancelled(cancelled), m_url(url), m_userAgent(std::move(userAgent))
+ {
+ }
+ 
+diff --git a/src/utils/LoopbackTransfer.h b/src/utils/LoopbackTransfer.h
+index da09f19..b224b3f 100644
+--- a/src/utils/LoopbackTransfer.h
++++ b/src/utils/LoopbackTransfer.h
+@@ -21,7 +21,8 @@ class LoopbackTransfer
+ {
+ public:
+   static bool Supports(std::string_view url);
+-  LoopbackTransfer(std::string_view url, const std::atomic<bool>& stopping, std::string userAgent = {});
++  LoopbackTransfer(std::string_view url, const std::atomic<bool>& stopping, std::string userAgent = {},
++                   const std::atomic<bool>* cancelled = nullptr);
+   ~LoopbackTransfer();
+ 
+   LoopbackTransfer(const LoopbackTransfer&) = delete;
+@@ -31,7 +32,7 @@ public:
+   int Open();
+   size_t Read(void* buffer, size_t size);
+   bool IsEOF() const;
+-  bool Failed() const { return m_failed || m_stopping.load(); }
++  bool Failed() const { return m_failed || m_stopping.load() || (m_cancelled && m_cancelled->load()); }
+   double Speed() const;
+   std::string_view Url() const { return m_url; }
+   const auto& Headers() const { return m_headers; }
+@@ -42,6 +43,7 @@ private:
+   void Poll();
+ 
+   const std::atomic<bool>& m_stopping;
++  const std::atomic<bool>* m_cancelled;
+   std::string m_url;
+   std::string m_userAgent;
+   ::CURL* m_easy{nullptr};
