@@ -1,4 +1,7 @@
-# Bounded DASH startup downloads: revision 21.5.26.11
+# Bounded DASH startup downloads: revisions 11–12
+
+Revision 12 additionally [primes selected playback media](first-media-priming.md)
+on the existing workers. This is separate from the temporary metadata window.
 
 The current patch 906 replaces the revision-9/10 byte-cache trial. Patches 903
 (record reuse), 904 (comments) and 905 (shared live-start anchor) remain active.
@@ -107,7 +110,7 @@ The retired `Initialization reuse:` messages should no longer appear.
 
 Remove the two retired patch files when manually copying this package over an
 older staged checkout, then perform a clean ISA source rebuild. Install
-`inputstream.adaptive-21.5.26.11.zip` and restart Kodi. Capture Channel 5, Channel
+`inputstream.adaptive-21.5.26.12.zip` and restart Kodi. Capture Channel 5, Channel
 4/More4 and directly routed Kayo with unchanged settings. Check overlapping
 probe requests, expected request counts, quality changes, audio/subtitle changes,
 period/ad transitions, stop/restart, multiple clients and continued alignment.

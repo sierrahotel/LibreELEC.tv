@@ -15,16 +15,19 @@ second independently maintained deployment branch.
 | 904 | `904-isa-documentation.patch` | Source comments describing ownership, transport, selection and lifecycle |
 | 905 | `905-dash-live-start-anchor.patch` | Shared presentation-time anchor for initial DASH live startup |
 | 906 | `906-dash-startup-downloads.patch` | Two original HTTP requests for independent DASH metadata probes, with bounded staging |
+| 907 | `907-first-media-priming.patch` | Prime selected playback A/V media before reader waits, using existing workers |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
-The recipe retains upstream 21.5.26 and sets package revision 11. Patch 904 changes
+The recipe retains upstream 21.5.26 and sets package revision 12. Patch 904 changes
 comments only; it introduces no additional behavior beyond the prepared revision-7
 startup fix. Patch 905 adds the [live-start anchor](live-start-anchor.md).
 Patch 906 now adds [startup concurrency](startup-concurrency.md). The former
 `906-dash-initialization-reuse.patch` and `907-init-reuse-diagnostics.patch` are
 retired and removed. Their byte-cache implementation and tests are not build
-inputs in revision 11. Patches 903 and 905 remain unchanged.
+inputs in revision 12. Current patch 907 adds [first-media priming](first-media-priming.md);
+it is a different file from the retired diagnostic patch. Patches 903 and 905
+remain unchanged.
 
 Some older patches are also staged from hls-broker helpers. The older preparation
 script writes revision 6, so build this updated LibreELEC package directly for
@@ -68,7 +71,7 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.11.zip` and restart Kodi. Local validation used
+Install `inputstream.adaptive-21.5.26.12.zip` and restart Kodi. Local validation used
 verified package/source subsets rather than a full Pi build tree; no target addon
 binary was built in that validation environment.
 
@@ -93,11 +96,20 @@ AdaptiveStream.cpp, CurlUtils.cpp and LoopbackTransfer.cpp compile to native
 objects with the actual Kodi SDK and pinned ISA/Bento4 headers. These checks are
 not a complete link, provider/CDM playback test or Raspberry Pi build.
 
-All seven current patches apply cleanly and reproduce the tested changed source.
+Revision 11’s seven patches applied cleanly and reproduced its tested changed source.
 Package shell/Python syntax and relative links were checked. Remove the retired
 cache patches from any manually staged package directory and use a clean ISA
 source rebuild, so a previously applied cache patch cannot remain in a build
 work directory. Target addon build and startup timing verification remain pending.
+
+Revision 12 validation: all 21 first-media cases passed against production
+AdaptiveStream worker, buffer and timeline code with controlled HTTP delivery
+and unrelated service doubles. These also passed ASan/UBSan with leak checking
+disabled. The existing 33 startup-transport, 19 anchor and 17 record cases passed
+(90 native cases total). Session.cpp, AdaptiveStream.cpp and AdaptiveTree.cpp
+compile to native objects with actual pinned headers and the Kodi SDK. All eight
+patches reconstruct the changed source exactly. This is not full addon linking,
+Pi execution, or CDM/provider validation; those remain target checks.
 
 For a target test, compare Channel 4, Channel 5 and direct Kayo with the same
 initial ISA settings. Capture addon invocation, manifest completion, license

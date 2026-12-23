@@ -66,7 +66,11 @@ it never satisfies a later request from a previous response.
 `AdaptiveStream::DownloadImpl` can fill a caller vector or pass bytes through
 `AdaptiveTree::OnDataArrived` into segment storage. Original startup responses
 use that same processing and notifications. The temporary probe and later
-playback reader retain separate downloads and parser state.
+playback reader retain separate downloads and parser state. Revision 12 adds
+[first-media priming](first-media-priming.md): enabled, ready DASH A/V readers
+queue their first media segment before any reader waits for data. This uses
+existing stream workers and buffer slots, preserves initialization bytes and
+read positions, and leaves the normal transition/timestamp logic in control.
 
 ## Execution contexts
 

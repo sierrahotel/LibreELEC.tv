@@ -1,0 +1,180 @@
+diff --git a/src/Session.cpp b/src/Session.cpp
+index a8b0cb3..71083cf 100644
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -1168,6 +1168,16 @@ bool CSession::GetNextSample(ISampleReader*& sampleReader)
+   CStream* res{nullptr};
+   CStream* waiting{nullptr};
+ 
++  // Queue enabled A/V media before any reader's synchronous Start can wait for
++  // its first bytes. Use existing download workers, not parser/CDM concurrency.
++  for (auto& stream : m_streams)
++  {
++    if (!stream->m_isEnabled || !stream->m_adStream.NeedsFirstMediaPrime()) continue;
++    auto* reader = stream->GetReader();
++    if (reader && !reader->IsReadSampleAsyncWorking() && reader->IsReady() && !reader->EOS())
++      stream->m_adStream.PrimeFirstMedia();
++  }
++
+   for (auto& stream : m_streams)
+   {
+     bool isStarted{false};
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 5571b2e..6a830c9 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -723,6 +723,8 @@ bool AdaptiveStream::parseIndexRange(PLAYLIST::CRepresentation* rep,
+ 
+ bool AdaptiveStream::start_stream(const uint64_t startPts)
+ {
++  m_firstMediaPrimePending = false;
++  m_firstMediaPrimed = false;
+   // Used for initial opening, re-enabling and representation changes. Worker
+   // creation here is per AdaptiveStream, including temporary metadata probes;
+   // it is not governed by the host's number of physical CPU cores.
+@@ -978,11 +980,77 @@ bool AdaptiveStream::start_stream(const uint64_t startPts)
+   if (state_ == RUNNING)
+   {
+     current_rep_->SetIsEnabled(true);
++    const auto type = current_adp_->GetStreamType();
++    m_firstMediaPrimePending = m_tree->GetTreeType() == TreeType::DASH &&
++        current_rep_->GetContainerType() == ContainerType::MP4 &&
++        current_rep_->HasInitSegment() && current_rep_->HasSegmentTemplate() &&
++        (type == StreamType::VIDEO || type == StreamType::AUDIO);
+     return true;
+   }
+   return false;
+ }
+ 
++bool AdaptiveStream::PrimeFirstMedia()
++{
++  // Only selected playback readers call this. Metadata probes never do, and
++  // subtitles/other formats retain their ordinary demand-driven path.
++  if (!m_firstMediaPrimePending) return false;
++  const auto type = current_adp_->GetStreamType();
++  if (m_tree->GetTreeType() != TreeType::DASH || m_tree->IsStopping() || !thread_data_ ||
++      (type != StreamType::VIDEO && type != StreamType::AUDIO) || m_fixateInitialization)
++  {
++    m_firstMediaPrimePending = false;
++    return false;
++  }
++
++  // Never wait for another download, parser or manifest HTTP update here.
++  // The caller checks that this stream has no asynchronous sample read active.
++  std::unique_lock<std::mutex> downloadLock(thread_data_->mutex_dl_, std::try_to_lock);
++  if (!downloadLock.owns_lock()) return false;
++  if (state_ != RUNNING || thread_data_->thread_stop_ || worker_processing_ ||
++      available_segment_buffers_ != 1 || valid_segment_buffers_ != 1 ||
++      segment_buffers_.size() < 2 || !segment_buffers_[0]->segment.IsInitialization())
++  {
++    m_firstMediaPrimePending = false;
++    return false;
++  }
++  std::unique_lock<AdaptiveTree::TreeUpdateThread> updateLock(m_tree->GetTreeUpdMutex(),
++                                                           std::try_to_lock);
++  if (!updateLock.owns_lock()) return false;
++  if (current_rep_->GetContainerType() != ContainerType::MP4 || !current_rep_->HasSegmentTemplate())
++  {
++    m_firstMediaPrimePending = false;
++    return false;
++  }
++  const auto* first = current_rep_->GetNextSegment();
++  if (!first || first->IsInitialization()) return false;
++  const auto position = current_rep_->Timeline().GetPos(first);
++  if (position >= current_rep_->Timeline().GetSize()) return false;
++
++  // Slot zero, read position, current segment and timestamps belong to the
++  // consumer. Stage only the following slot; ensureSegment performs the normal
++  // transition when that consumer has finished reading its initialization.
++  auto& buffer = *segment_buffers_[1];
++  buffer.segment = *first;
++  buffer.segment_number = current_rep_->GetStartNumber() + position;
++  buffer.rep = current_rep_;
++  buffer.buffer.clear();
++  ++available_segment_buffers_;
++  m_firstMediaPrimePending = false;
++  m_firstMediaPrimed = true;
++  LOG::Log(LOGDEBUG, "[AS-%u] First media: queued segment %llu on existing worker",
++           clsId, static_cast<unsigned long long>(buffer.segment_number));
++  thread_data_->signal_dl_.notify_one();
++
++  // Wait only for PrepareNextDownload's bookkeeping acknowledgement, not HTTP
++  // completion. This prevents the consumer rotating out the init before the
++  // worker has claimed the media slot. No reader-buffer lock is held here.
++  while (valid_segment_buffers_ < available_segment_buffers_ && state_ == RUNNING &&
++         !thread_data_->thread_stop_ && !m_tree->IsStopping())
++    thread_data_->signal_dl_.wait_for(downloadLock, 25ms);
++  return state_ == RUNNING && !m_tree->IsStopping();
++}
++
+ bool AdaptiveStream::ensureSegment()
+ {
+   // Reader-side transition between buffered segments. The download worker and
+@@ -1021,6 +1089,9 @@ bool AdaptiveStream::ensureSegment()
+       return false;
+ 
+     const CSegment* nextSegment{nullptr};
++    const bool consumingPrimedInit = m_firstMediaPrimed && valid_segment_buffers_ > 0 &&
++        segment_buffers_[0]->segment.IsInitialization();
++    if (consumingPrimedInit) m_firstMediaPrimed = false;
+ 
+     if (valid_segment_buffers_ > 0)
+     {
+@@ -1106,8 +1177,10 @@ bool AdaptiveStream::ensureSegment()
+       CRepresentation* newRep = current_rep_;
+       bool isBufferFull = valid_segment_buffers_ >= max_buffer_length_;
+ 
+-      if (!segment_buffers_[0]->segment.IsInitialization() && available_segment_buffers_ > 0 &&
+-          !isBufferFull) // Defer until we have some free buffer
++      // Priming places media after init early. Preserve the ordinary first
++      // transition's rendition choice rather than selecting the next quality early.
++      if (!consumingPrimedInit && !segment_buffers_[0]->segment.IsInitialization() &&
++          available_segment_buffers_ > 0 && !isBufferFull) // Defer until we have some free buffer
+       {
+         // The representation from the last added segment buffer
+         CRepresentation* prevRep = segment_buffers_[available_segment_buffers_ - 1]->rep;
+diff --git a/src/common/AdaptiveStream.h b/src/common/AdaptiveStream.h
+index 93debcb..10994a7 100644
+--- a/src/common/AdaptiveStream.h
++++ b/src/common/AdaptiveStream.h
+@@ -67,6 +67,10 @@ enum class EVENT_TYPE
+     void Reset();
+     // Snapshot and start one original DASH init request on the startup window.
+     bool PrefetchInitialization();
++    // Queue the first media segment on the existing worker without consuming
++    // the init buffer or starting a sample reader. Session-thread use only.
++    bool PrimeFirstMedia();
++    bool NeedsFirstMediaPrime() const { return m_firstMediaPrimePending; }
+     bool start_stream(const uint64_t startPts = 0);
+     /*!
+      * \brief Disable current representation, wait the current download is finished and stop downloads.
+@@ -271,6 +275,9 @@ enum class EVENT_TYPE
+     THREADDATA *thread_data_;
+ 
+     std::unique_ptr<StartupDownload> m_startupInit;
++    bool m_firstMediaPrimePending{false}; // Session-thread startup/reopen gate.
++    bool m_firstMediaPrimed{false}; // Preserve the first transition's chooser behavior.
++
+ 
+     AdaptiveTree* m_tree;
+     AdaptiveStreamObserver *observer_;
+diff --git a/src/common/AdaptiveTree.h b/src/common/AdaptiveTree.h
+index 628052e..bc17bf2 100644
+--- a/src/common/AdaptiveTree.h
++++ b/src/common/AdaptiveTree.h
+@@ -295,6 +295,15 @@ public:
+     //        If an update is in progress, block the code until the update is finished.
+     void lock() { Pause(); }
+ 
++    // Opportunistic work must not wait behind an update's network request.
++    bool try_lock()
++    {
++      std::unique_lock<std::mutex> lock(m_updMutex, std::try_to_lock);
++      if (!lock.owns_lock()) return false;
++      ++m_waitQueue;
++      return true;
++    }
++
+     // \brief As "std::mutex" unlock, but resume the manifest updates (support std::lock_guard).
+     void unlock() { Resume(); }
+ 

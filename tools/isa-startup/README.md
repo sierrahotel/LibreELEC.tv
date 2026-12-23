@@ -1,16 +1,25 @@
 # ISA startup initialization: stage 1
 
-Current package: **21.5.26.11**. It removes the byte-cache trial and its diagnostics
-and replaces patch 906 with `906-dash-startup-downloads.patch`. See
+Current package: **21.5.26.12**. It retains the .11 metadata window and adds
+`907-first-media-priming.patch`. See [first-media-priming.md](../../docs/isa/first-media-priming.md)
+and
 [startup-concurrency.md](../../docs/isa/startup-concurrency.md).
 
 `run-startup-download.py --source /path/to/patched/ISA` runs 33 cases against the
 production window/pipe and LoopbackTransfer, including real local HTTP overlap,
 exact origin request counts and cancellation. These passed natively and with
 ASan/UBSan (`--sanitize`, leak checking disabled). Existing 19 anchor and 17
-initialization-record cases also passed. Four edited production components
-compile to native objects using actual Kodi/ISA/Bento4 headers. The seven-patch
+initialization-record cases also passed. Three affected production components
+compile to native objects using actual Kodi/ISA/Bento4 headers. The eight-patch
 stack applies cleanly. Full target addon build and playback timing remain pending.
+The first-media runner adds 21 tests against actual AdaptiveStream worker/buffer
+code with controlled HTTP delivery. Run `run-first-media.py --source ISA_SOURCE
+--kodi-include KODI_SDK_INCLUDE --bento-include BENTO_INCLUDE`; add `--sanitize`
+for ASan/UBSan. BENTO_INCLUDE must contain `bento4/Ap4.h`. These passed both ways
+(leak checking disabled), giving 90 native cases across the four suites. Three
+affected production components compile to native objects; all eight patches
+reproduce the changed source. Full Pi addon linking/playback remains pending.
+
 The stage-1 investigation below is a historical record of patch 903.
 
 Status: source changes prepared for 21.5.26.7 and tested natively. Raspberry Pi

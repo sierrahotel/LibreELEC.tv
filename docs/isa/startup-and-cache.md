@@ -4,7 +4,8 @@
 
 Retain the source duplication fix and shared live-start anchor. Remove the
 initialization-byte cache and its diagnostic patch introduced in revisions 9–10.
-Proceed with [bounded original-request concurrency](startup-concurrency.md).
+Proceed with [bounded original-request concurrency](startup-concurrency.md),
+retained in revision 12 alongside [selected first-media priming](first-media-priming.md).
 No broker behavior change is part of this update.
 
 ## The source fix remains valuable
