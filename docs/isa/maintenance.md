@@ -61,9 +61,9 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.7.zip` and restart Kodi. This working area
-contains the relevant verified package/source files, not a full Pi build tree;
-no target addon binary has been built here.
+Install `inputstream.adaptive-21.5.26.7.zip` and restart Kodi. Local validation used
+verified package/source subsets rather than a full Pi build tree; no target addon
+binary was built in that validation environment.
 
 The native regression runner and its 17 cases are documented in
 [the stage-1 record](../../tools/isa-startup/README.md). These compile the actual

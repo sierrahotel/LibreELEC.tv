@@ -2,7 +2,7 @@
 
 This guide documents upstream ISA **21.5.26-Omega** at commit
 `23408503aa0330e5b731977f451bbacf32992e4f`, with this project's LibreELEC
-broker patches and the local startup fix for package **21.5.26.7**. It describes
+broker patches and the project startup fix for package **21.5.26.7**. It describes
 the inspected code, not every ISA release. The startup fix has native regression
 coverage; target playback validation is still pending.
 

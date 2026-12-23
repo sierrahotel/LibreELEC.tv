@@ -1,6 +1,7 @@
 # ISA startup initialization: stage 1
 
-Status: implemented and tested locally; not published or built for Raspberry Pi.
+Status: source changes prepared for 21.5.26.7 and tested natively. Raspberry Pi
+build and playback validation remain pending.
 
 The [ISA developer guide](../../docs/isa/README.md) covers the wider architecture,
 interfaces, routing, threading and the remaining initialization-cache opportunity.
@@ -102,7 +103,7 @@ Recorded local results:
 Compiler: GCC 14.2.0, x86-64. Kodi SDK checkout:
 `a3a448d26b8d560a65655dab2cd122994dc4e146`.
 Upstream ISA: `23408503aa0330e5b731977f451bbacf32992e4f`, tag
-`21.5.26-Omega`. The source and package work areas contain the relevant files
+`21.5.26-Omega`. The local validation source and package work areas contain the relevant files
 retrieved from verified upstream blobs and the published LibreELEC package;
 they are not full LibreELEC build trees.
 
