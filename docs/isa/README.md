@@ -2,7 +2,7 @@
 
 This guide documents upstream ISA **21.5.26-Omega** at commit
 `23408503aa0330e5b731977f451bbacf32992e4f`, with this project's LibreELEC
-broker patches and the project startup fixes for package **21.5.26.14**. It describes
+broker patches and the project startup fixes for package **21.5.26.15**. It describes
 the inspected code, not every ISA release. The startup fix has native regression
 coverage; target playback validation is still pending.
 
@@ -86,3 +86,6 @@ comment-only patch, so they reach the source actually compiled by LibreELEC.
 Revision 14 restores .12 behavior with a monotonically increasing package
 version. The [retired .13 experiment](playback-initialization.md) remains in Git
 and is excluded from the active build. No coordinated Kodi change is required.
+
+Revision 15 adds [periodic DASH manifest fetch isolation](manifest-lock.md) on
+the restored baseline; the coordinated .13 experiment remains inactive.

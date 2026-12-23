@@ -1,3 +1,8 @@
+Revision 15 adds `run-manifest-lock.py`: 18 production updater/DASH phase and
+merge cases with controlled HTTP/parser doubles, also passing ASan/UBSan with
+leak checking disabled. Combined with the 90 active regressions: 108 native cases.
+See [manifest locking](../../docs/isa/manifest-lock.md) for validation limits.
+
 Revision 14 restores .12 source behavior. The active suites remain the 90
 native transport, first-media, anchor and record cases. The .13 experiment-only
 transaction/access tests and both coordination patches are excluded. See the
@@ -5,7 +10,7 @@ transaction/access tests and both coordination patches are excluded. See the
 
 # ISA startup initialization: stage 1
 
-Current package: **21.5.26.14**. It retains the .11 metadata window and adds
+Current package: **21.5.26.15**. It retains the .11 metadata window and adds
 `907-first-media-priming.patch`. See [first-media-priming.md](../../docs/isa/first-media-priming.md)
 and
 [startup-concurrency.md](../../docs/isa/startup-concurrency.md).

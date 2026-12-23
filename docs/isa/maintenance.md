@@ -16,6 +16,7 @@ second independently maintained deployment branch.
 | 905 | `905-dash-live-start-anchor.patch` | Shared presentation-time anchor for initial DASH live startup |
 | 906 | `906-dash-startup-downloads.patch` | Two original HTTP requests for independent DASH metadata probes, with bounded staging |
 | 907 | `907-first-media-priming.patch` | Prime selected playback A/V media before reader waits, using existing workers |
+| 908 | `908-dash-manifest-lock.patch` | Snapshot/fetch/apply periodic DASH updates without blocking readers during HTTP |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
@@ -71,7 +72,7 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.14.zip` and restart Kodi. Local validation used
+Install `inputstream.adaptive-21.5.26.15.zip` and restart Kodi. Local validation used
 verified package/source subsets rather than a full Pi build tree; no target addon
 binary was built in that validation environment.
 
@@ -155,3 +156,7 @@ and immutable commits are linked in [the retired experiment](playback-initializa
 ISA .14 can be installed on the already-built experimental Kodi image: it no
 longer advertises the planning capability, so that image sends no private hints.
 Removing the Kodi patch from the next image rebuild removes the unused code.
+
+Revision 15 adds the independent DASH manifest-lock change, bringing the active
+stack to nine patches (900–908). Its new 908 filename differs from the retired
+.13 patch. See [scope, tests and target validation](manifest-lock.md).

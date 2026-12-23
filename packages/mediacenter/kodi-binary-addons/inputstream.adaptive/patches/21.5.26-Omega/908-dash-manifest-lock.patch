@@ -1,0 +1,247 @@
+diff --git a/src/common/AdaptiveTree.cpp b/src/common/AdaptiveTree.cpp
+index acead2b..49f1ef3 100644
+--- a/src/common/AdaptiveTree.cpp
++++ b/src/common/AdaptiveTree.cpp
+@@ -289,13 +289,7 @@ namespace adaptive
+                                });
+ 
+       updLck.unlock();
+-      // If paused, wait until last "Resume" will be called
+-      std::unique_lock<std::mutex> lckWait(m_waitMutex);
+-      m_cvWait.wait(lckWait, [&] { return m_waitQueue == 0 || m_threadStop; });
+-      if (m_threadStop)
+-        break;
+-
+-      updLck.lock();
++      WaitForReaders(updLck);
+       if (m_threadStop || m_tree->IsStopping())
+         break;
+ 
+@@ -311,7 +305,42 @@ namespace adaptive
+         m_resetInterval = false;
+       }
+ 
+-      m_tree->OnUpdateSegments();
++      auto update = m_tree->PrepareManifestUpdate();
++      if (!update)
++      {
++        m_tree->OnUpdateSegments();
++        continue;
++      }
++      // Fetch owns a request snapshot only. Readers can use the unchanged live
++      // tree during network waits; this worker is still the only periodic updater.
++      LOG::Log(LOGDEBUG, "Manifest update: fetching request snapshot outside playlist lock");
++      updLck.unlock();
++      const bool fetched = update->Fetch();
++      LOG::Log(LOGDEBUG, "Manifest update: fetch %s; waiting for reader pauses",
++               fetched ? "complete" : "failed");
++      WaitForReaders(updLck);
++      if (m_threadStop || m_tree->IsStopping()) break;
++      if (fetched)
++      {
++        LOG::Log(LOGDEBUG, "Manifest update: parsing and merging under playlist lock");
++        update->Apply();
++      }
++    }
++  }
++
++  void AdaptiveTree::TreeUpdateThread::WaitForReaders(std::unique_lock<std::mutex>& updateLock)
++  {
++    for (;;)
++    {
++      std::unique_lock<std::mutex> waitLock(m_waitMutex);
++      m_cvWait.wait(waitLock, [&] {
++        return m_waitQueue == 0 || m_threadStop || m_tree->IsStopping();
++      });
++      updateLock.lock();
++      // A reader can pause after the condition wake but before updateLock was
++      // acquired. Recheck while holding the actual mutation exclusion lock.
++      if (m_waitQueue == 0 || m_threadStop || m_tree->IsStopping()) return;
++      updateLock.unlock();
+     }
+   }
+ 
+@@ -324,6 +353,9 @@ namespace adaptive
+ 
+   void AdaptiveTree::TreeUpdateThread::Resume()
+   {
++    // Match the condition-variable predicate/wait handshake to avoid a lost
++    // final-reader notification while the updater is entering its merge wait.
++    std::lock_guard<std::mutex> waitLock(m_waitMutex);
+     // assert(m_waitQueue != 0); // Debug only, resume without any pause
+     m_waitQueue--;
+     // If there are no more pauses, unblock the update thread
+diff --git a/src/common/AdaptiveTree.h b/src/common/AdaptiveTree.h
+index bc17bf2..ec27f09 100644
+--- a/src/common/AdaptiveTree.h
++++ b/src/common/AdaptiveTree.h
+@@ -292,7 +292,8 @@ public:
+     void ResetInterval() { m_resetInterval = true; }
+ 
+     // \brief As "std::mutex" lock, but put in pause the manifest updates (support std::lock_guard).
+-    //        If an update is in progress, block the code until the update is finished.
++    //        Blocks during protected snapshot/parse/merge work. An isolated DASH
++    //        HTTP fetch may continue while readers have updates paused.
+     void lock() { Pause(); }
+ 
+     // Opportunistic work must not wait behind an update's network request.
+@@ -314,6 +315,7 @@ public:
+     void Worker();
+     void Pause();
+     void Resume();
++    void WaitForReaders(std::unique_lock<std::mutex>& updateLock);
+ 
+     std::thread m_thread;
+     AdaptiveTree* m_tree{nullptr};
+@@ -337,7 +339,8 @@ public:
+    *        to put in pause/resume tree manifest updates betweeen other operations.
+    *        NOTE: this is a custom mutex that act as reentrant way,
+    *        then can be used at same time by different threads, the code that call the mutex lock
+-   *        will be blocked only when the manifest updates are already in progress.
++   *        blocks only while protected update work is in progress; an isolated
++   *        periodic DASH HTTP fetch does not hold this exclusion lock.
+    */
+   TreeUpdateThread& GetTreeUpdMutex() { return m_updThread; };
+ 
+@@ -395,6 +398,18 @@ protected:
+    */
+   virtual void OnUpdateSegments() { lastUpdated_ = std::chrono::system_clock::now(); }
+ 
++  // A periodic update may snapshot request state under the updater lock, fetch
++  // outside it, then parse/merge under the lock after all reader pauses end.
++  // Other manifest types retain their existing locked OnUpdateSegments path.
++  class ManifestUpdate
++  {
++  public:
++    virtual ~ManifestUpdate() = default;
++    virtual bool Fetch() = 0;
++    virtual void Apply() = 0;
++  };
++  virtual std::unique_ptr<ManifestUpdate> PrepareManifestUpdate() { return {}; }
++
+   // Manifest update interval in ms,
+   // Non-zero value: refresh interval starting from the moment mpd download was initiated
+   // Value 0: refresh each time we need to make new segments
+diff --git a/src/parser/DASHTree.cpp b/src/parser/DASHTree.cpp
+index 7d7c8f8..bddf2b1 100644
+--- a/src/parser/DASHTree.cpp
++++ b/src/parser/DASHTree.cpp
+@@ -1583,55 +1583,70 @@ void adaptive::CDashTree::OnRequestSegments(PLAYLIST::CPeriod* period,
+   }
+ }
+ 
+-//! @todo: check updated variables that are not thread safe
+-void adaptive::CDashTree::OnUpdateSegments()
++// One periodic worker owns this request. Fetch references no live periods or
++// representations and mutates only its own response. The owner outlives the
++// worker (Uninitialize joins it before playlist destruction).
++struct adaptive::CDashTree::UpdateRequest : AdaptiveTree::ManifestUpdate
+ {
+-  if (IsStopping())
+-    return;
+-  lastUpdated_ = std::chrono::system_clock::now();
+-
+-  std::unique_ptr<CDashTree> updateTree{std::move(Clone())};
++  CDashTree& owner;
++  std::unique_ptr<CDashTree> updateTree;
++  std::string url;
++  std::map<std::string, std::string> headers;
++  CURL::HTTPResponse response;
+ 
+-  // Custom manifest update url parameters
+-  std::string manifestParams = m_manifestUpdParams;
++  explicit UpdateRequest(CDashTree& tree) : owner(tree), updateTree(tree.Clone()) {}
++  bool Fetch() override
++  {
++    return owner.DownloadManifestUpd(url, headers, {"etag", "last-modified"}, response);
++  }
++  void Apply() override
++  {
++    // Parsing and the existing merge stay protected. No shared chooser/parser
++    // work is moved into the unlocked network phase.
++    if (owner.IsStopping() ||
++        !updateTree->Open(response.effectiveUrl, response.headers, response.data) ||
++        owner.IsStopping()) return;
++    owner.MergeManifestUpdate(updateTree, response.headers);
++  }
++};
+ 
+-  std::string manifestUrl;
++std::unique_ptr<adaptive::AdaptiveTree::ManifestUpdate> adaptive::CDashTree::PrepareManifestUpdate()
++{
++  if (IsStopping()) return {};
++  lastUpdated_ = std::chrono::system_clock::now();
++  auto update = std::make_unique<UpdateRequest>(*this);
++  const auto manifestParams = m_manifestUpdParams;
+   if (location_.empty())
+   {
+-    manifestUrl = manifest_url_;
+-    if (!manifestParams.empty())
+-      manifestUrl = URL::RemoveParameters(manifestUrl);
++    update->url = manifest_url_;
++    if (!manifestParams.empty()) update->url = URL::RemoveParameters(update->url);
+   }
+-  else
+-    manifestUrl = location_;
+-
++  else update->url = location_;
+   if (manifestParams.find("$START_NUMBER$") != std::string::npos)
+-  {
+-    // This was a old custom YouTube implementation no longer used
+     LOG::LogF(LOGERROR,
+               "The $START_NUMBER$ placeholder in the manifest parameters is no longer supported.");
+-  }
+-
+-  // Set header data based from previous manifest request
+   if (!m_manifestRespHeaders["etag"].empty())
+     m_manifestHeaders["If-None-Match"] = "\"" + m_manifestRespHeaders["etag"] + "\"";
+-
+   if (!m_manifestRespHeaders["last-modified"].empty())
+     m_manifestHeaders["If-Modified-Since"] = m_manifestRespHeaders["last-modified"];
++  update->headers = m_manifestHeaders;
++  URL::AppendParameters(update->url, manifestParams);
++  return update;
++}
+ 
+-  URL::AppendParameters(manifestUrl, manifestParams);
+-
+-  // Download and open the manifest update
+-  CURL::HTTPResponse resp;
+-  if (!DownloadManifestUpd(manifestUrl, m_manifestHeaders, {"etag", "last-modified"}, resp) ||
+-      IsStopping() ||
+-      !updateTree->Open(resp.effectiveUrl, resp.headers, resp.data))
+-  {
+-    return;
+-  }
++void adaptive::CDashTree::OnUpdateSegments()
++{
++  // Demand-driven updates keep the existing synchronous caller/pause scope.
++  auto update = PrepareManifestUpdate();
++  if (update && update->Fetch() && !IsStopping()) update->Apply();
++}
+ 
++void adaptive::CDashTree::MergeManifestUpdate(
++    std::unique_ptr<CDashTree>& updateTree,
++    const std::map<std::string, std::string>& responseHeaders)
++{
+   // Update local members for the next manifest update
+-  m_manifestRespHeaders = resp.headers;
++  m_manifestRespHeaders = responseHeaders;
+   location_ = updateTree->location_;
+ 
+   for (size_t index{0}; index < updateTree->m_periods.size(); index++)
+diff --git a/src/parser/DASHTree.h b/src/parser/DASHTree.h
+index b9e24c6..b067275 100644
+--- a/src/parser/DASHTree.h
++++ b/src/parser/DASHTree.h
+@@ -109,6 +109,10 @@ protected:
+                                  PLAYLIST::CRepresentation* rep) override;
+ 
+   virtual void OnUpdateSegments() override;
++  std::unique_ptr<ManifestUpdate> PrepareManifestUpdate() override;
++  struct UpdateRequest;
++  void MergeManifestUpdate(std::unique_ptr<CDashTree>& updateTree,
++                           const std::map<std::string, std::string>& responseHeaders);
+ 
+   // The lower start number of segments
+   uint64_t m_segmentsLowerStartNumber{0};

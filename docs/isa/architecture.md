@@ -116,3 +116,7 @@ though this project's annotations focus on ISA-owned coordination code.
 ISA normally returns demuxed samples to Kodi's decoding pipeline. The optional
 `CVideoCodecAdaptive` path delegates supported video operations through the CDM
 interface. Do not infer that every ISA stream is software-decoded inside ISA.
+
+Revision 15 separates periodic DASH update HTTP from protected reader state.
+The updater snapshots under its mutex, fetches without it, then waits for reader
+pauses before parsing and applying the original merge. See [manifest locking](manifest-lock.md).
