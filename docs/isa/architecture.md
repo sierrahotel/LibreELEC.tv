@@ -116,7 +116,3 @@ though this project's annotations focus on ISA-owned coordination code.
 ISA normally returns demuxed samples to Kodi's decoding pipeline. The optional
 `CVideoCodecAdaptive` path delegates supported video operations through the CDM
 interface. Do not infer that every ISA stream is software-decoded inside ISA.
-
-With the matched Kodi patch, revision 13 receives intended video/audio IDs
-before reader opening and overlaps their eligible original init requests. See
-[playback initialization](playback-initialization.md) for negotiation and ownership.

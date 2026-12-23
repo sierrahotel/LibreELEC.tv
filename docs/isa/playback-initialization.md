@@ -1,3 +1,23 @@
+# Retired .13 experiment — excluded from the active build
+
+Revision 14 restores revision 12 behavior and removes the coordinated Kodi/ISA
+initialization experiment. Revision 13 is preserved in Git, including its public
+access build correction:
+
+- [Canonical complete experiment](https://github.com/sierrahotel/LibreELEC.tv/commit/be1a5b9c2971d744cd4670196a4eb7b938ee2a5a)
+- [Matched staging bundle](https://github.com/sierrahotel/LibreElec-dev/tree/26e273147c4bed8cc15b9735764fc00c5ae11f58/broker-v4-routing/ISA)
+
+The experiment overlapped playback init requests correctly but did not show an
+overall latency benefit in the supplied runs. Maintaining private Kodi/ISA
+coordination is not justified by the current evidence. Future manifest locking
+and connection work will proceed independently from the revision 12 baseline.
+
+The material below is the historical .13 implementation record. Its patches,
+protocol header and experiment-only tests are absent from the active build.
+Do not stage the historical patches into the current package.
+
+---
+
 # Playback initialization overlap: ISA 21.5.26.13
 
 Build with `kodi-900.11-playback-init-plan.patch` and ISA patch

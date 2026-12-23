@@ -1,17 +1,11 @@
-Kodi build regression: `run-kodi-plan-access.py --source /path/to/patched/Kodi`
-compiles the complete production demux class and checks the three public planning
-calls through a base pointer. `--compare-ref` can verify the original broken
-patch reproduces the protected-access error. See the playback-init guide.
-
-Revision 13 adds `run-playback-init.py --source /path/to/patched/ISA`: 21
-selection-transaction cases against production code with stream/service doubles,
-also passing ASan/UBSan. Together with the four existing suites, 111 native
-cases pass. See [playback initialization](../../docs/isa/playback-initialization.md).
-The Kodi image must include patch 900.11 to activate this optimization.
+Revision 14 restores .12 source behavior. The active suites remain the 90
+native transport, first-media, anchor and record cases. The .13 experiment-only
+transaction/access tests and both coordination patches are excluded. See the
+[retirement record](../../docs/isa/playback-initialization.md).
 
 # ISA startup initialization: stage 1
 
-Current package: **21.5.26.13**. It retains the .11 metadata window and adds
+Current package: **21.5.26.14**. It retains the .11 metadata window and adds
 `907-first-media-priming.patch`. See [first-media-priming.md](../../docs/isa/first-media-priming.md)
 and
 [startup-concurrency.md](../../docs/isa/startup-concurrency.md).
