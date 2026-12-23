@@ -1,3 +1,8 @@
+Kodi build regression: `run-kodi-plan-access.py --source /path/to/patched/Kodi`
+compiles the complete production demux class and checks the three public planning
+calls through a base pointer. `--compare-ref` can verify the original broken
+patch reproduces the protected-access error. See the playback-init guide.
+
 Revision 13 adds `run-playback-init.py --source /path/to/patched/ISA`: 21
 selection-transaction cases against production code with stream/service doubles,
 also passing ASan/UBSan. Together with the four existing suites, 111 native

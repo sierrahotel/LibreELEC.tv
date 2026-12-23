@@ -1,15 +1,17 @@
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
-index a1d229b..64b43aa 100644
+index a1d229b..d1f67b8 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
-@@ -367,6 +367,7 @@ public:
- protected:
-   virtual void EnableStream(int id, bool enable) {}
-   virtual void OpenStream(int id) {}
-+  virtual void PlanStreams(int videoId, int audioId) {}
-   virtual CDemuxStream* GetStream(int iStreamId) const = 0;
-   virtual std::string GetStreamCodecName(int iStreamId) { return ""; }
+@@ -353,6 +353,9 @@ public:
+   */
+   virtual void OpenStream(int64_t demuxerId, int id) { OpenStream(id); }
  
++  // Public hint entry point used by VideoPlayer before opening track readers.
++  virtual void PlanStreams(int videoId, int audioId) {}
++
+   /*
+    * sets desired width / height for video stream
+    * adaptive demuxers like DASH can use this to choose best fitting video stream
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp
 index 0cdf8c3..5767471 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.cpp

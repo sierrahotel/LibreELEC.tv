@@ -113,3 +113,20 @@ quality changes, subtitles, video-only/audio-only media, HLS/direct Kayo, failed
 track fallback, stop during an init response, repeated starts and period changes.
 Check old Kodi/new ISA and new Kodi/old ISA combinations retain serial behavior.
 Measure ISA-to-OnAVStarted and whole channel-selection startup separately.
+
+## Kodi build correction
+
+The initial 900.11 publication placed `CDVDDemux::PlanStreams` in the protected
+section. The target build correctly rejected VideoPlayer's calls through the
+base demux pointer. The corrected 900.11 patch puts this entry point in the public
+section, alongside the public stream-opening interface. ISA stays at .13; its
+code and the wire protocol are unchanged. Replace the existing 900.11 patch
+rather than applying another copy. Clean/rebuild Kodi so the corrected patch is
+applied to fresh source; resume image packaging with the corrected checkout.
+
+`run-kodi-plan-access.py --source /path/to/patched/Kodi` compiles the complete
+production CDVDDemux class with unrelated type declarations supplied as doubles.
+It calls all three planning sites through a base pointer and verifies virtual
+dispatch. With `--compare-ref` set to the original broken patched source commit,
+the compiler must reproduce the protected-access error first. Both checks pass.
+This catches the reported failure; it is not a full Kodi translation-unit build.
