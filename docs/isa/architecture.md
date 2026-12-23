@@ -42,6 +42,10 @@ same milestone consistently across channels.
 
 ## Buffer and cache boundaries
 
+Initial DASH live starts use a shared [presentation-time anchor](live-start-anchor.md)
+to select track intervals. The anchor is period-owned metadata, separate from
+downloaded initialization bytes and segment buffers.
+
 | Mechanism | What it retains | Scope |
 | --- | --- | --- |
 | Adaptive stream segment buffers | Bytes being downloaded/read for a stream | One `AdaptiveStream` |

@@ -13,12 +13,13 @@ second independently maintained deployment branch.
 | 902 | `902-broker-routing.patch` | Managed per-playback media routing |
 | 903 | `903-startup-initialization.patch` | Reuse matching initialization records at source |
 | 904 | `904-isa-documentation.patch` | Source comments describing ownership, transport, selection and lifecycle |
+| 905 | `905-dash-live-start-anchor.patch` | Shared presentation-time anchor for initial DASH live startup |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
-The recipe retains upstream 21.5.26 and sets package revision 7. Patch 904 changes
+The recipe retains upstream 21.5.26 and sets package revision 8. Patch 904 changes
 comments only; it introduces no additional behavior beyond the prepared revision-7
-startup fix.
+startup fix. Patch 905 adds the [live-start anchor](live-start-anchor.md).
 
 Some older patches are also staged from hls-broker helpers. The older preparation
 script writes revision 6, so build this updated LibreELEC package directly for
@@ -61,7 +62,7 @@ From a full configured LibreELEC checkout:
 PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
 ```
 
-Install `inputstream.adaptive-21.5.26.7.zip` and restart Kodi. Local validation used
+Install `inputstream.adaptive-21.5.26.8.zip` and restart Kodi. Local validation used
 verified package/source subsets rather than a full Pi build tree; no target addon
 binary was built in that validation environment.
 

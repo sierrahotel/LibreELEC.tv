@@ -1,0 +1,231 @@
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 79dcabd..4a4e584 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "AdaptiveStream.h"
++#include "LiveStart.h"
+ 
+ #include "AdaptiveTree.h"
+ #ifndef INPUTSTREAM_TEST_BUILD
+@@ -718,30 +719,92 @@ bool AdaptiveStream::start_stream(const uint64_t startPts)
+         !m_tree->IsChangingPeriod() && !CSrvBroker::GetKodiProps().IsPlayTimeshift() &&
+         !current_rep_->Timeline().IsEmpty())
+     {
+-      size_t segPos = current_rep_->Timeline().GetSize() - 1;
+-      //! @todo: segment duration is not fixed for each segment, this can calculate a wrong delay
+-      const CSegment* lastSeg = current_rep_->Timeline().GetBack();
+-      uint64_t segDur = lastSeg->m_endPts - lastSeg->startPTS_;
+-
+-      size_t segPosDelay =
+-          static_cast<size_t>((m_tree->m_liveDelay * current_rep_->GetTimescale()) / segDur);
+-
+-      //! @todo: hackish workaround, when segment duration is same of live delay, force at least 1 position delay
+-      //! otherwise the current segment will be last available on the timeline,
+-      //! therefore when GetNextSegment is executed will return nullptr and the below (todo) BUG condition stop the playback
+-      if (segPosDelay == 0)
+-        segPosDelay = 1;
+-
+-      if (segPos > segPosDelay)
+-        segPos -= segPosDelay;
+-      else
++      if (m_tree->GetTreeType() == TreeType::DASH &&
++          (startPts == NO_PTS_VALUE || startPts == 0))
+       {
+-        //! @todo: Unhandled! should fall on previous period (when exists)
+-        //! since is needed change period all this code should be moved just after manifest parsing and before period init
+-        segPos = 0;
++        // Freeze a common video-based anchor before probes or real tracks can
++        // independently choose different live edges. No I/O while holding this.
++        std::lock_guard<AdaptiveTree::TreeUpdateThread> lock(m_tree->GetTreeUpdMutex());
++        std::lock_guard<std::mutex> anchorLock(current_period_->m_liveStartMutex);
++        auto timeline = [this](CRepresentation* rep)
++        {
++          long double offset = 0;
++          if (!rep->GetTimescale())
++            return LiveTimeline{rep->Timeline(), 0, 0};
++          const auto periodStart = current_period_->GetStart() == NO_VALUE ? 0 : current_period_->GetStart();
++          if (rep->HasSegmentTemplate() && rep->GetSegmentTemplate()->HasPresTimeOffset())
++            offset = static_cast<long double>(periodStart) / 1000 -
++                     static_cast<long double>(rep->GetSegmentTemplate()->GetPresTimeOffset()) / rep->GetTimescale();
++          else if (rep->HasSegmentList())
++            offset = static_cast<long double>(periodStart) / 1000 -
++                     static_cast<long double>(rep->GetSegmentList()->GetPresTimeOffset()) / rep->GetTimescale();
++          // DASH template timelines without PTO already include period start.
++          return LiveTimeline{rep->Timeline(), rep->GetTimescale(), offset};
++        };
++        auto& anchor = current_period_->m_liveStartAnchor;
++        if (!anchor)
++        {
++          CRepresentation* reference = current_rep_;
++          if (current_adp_->GetStreamType() != StreamType::VIDEO)
++          {
++            bool foundVideo = false;
++            for (const auto& adp : current_period_->GetAdaptationSets())
++            {
++              if (adp->GetStreamType() == StreamType::VIDEO)
++                for (const auto& rep : adp->GetRepresentations())
++                  if (!rep->Timeline().IsEmpty() && rep->GetTimescale())
++                  {
++                    reference = rep.get();
++                    foundVideo = true;
++                    break;
++                  }
++              if (foundVideo)
++                break;
++            }
++          }
++          if (reference->GetTimescale())
++            anchor = MakeLiveStartAnchor(timeline(reference), m_tree->m_liveDelay);
++        }
++        const auto track = timeline(current_rep_);
++        const auto position = anchor ? FindLiveStart(track, *anchor,
++            current_adp_->GetStreamType() == StreamType::AUDIO ? 0.050L : 0) : std::nullopt;
++        if (!position)
++        {
++          LOG::LogF(LOGERROR, "[AS-%u] No valid live-start timeline", clsId);
++          return false;
++        }
++        current_rep_->current_segment_ = LiveStartPredecessor(track, *position);
++        LOG::Log(LOGDEBUG, "[AS-%u] Live start: anchor %.6f s, selected %.6f s, timescale %u",
++                 clsId, static_cast<double>(*anchor),
++                 static_cast<double>(track.Time(track.segments.Get(*position)->startPTS_)), track.timescale);
+       }
++      else
++      {
++        size_t segPos = current_rep_->Timeline().GetSize() - 1;
++        //! @todo: segment duration is not fixed for each segment, this can calculate a wrong delay
++        const CSegment* lastSeg = current_rep_->Timeline().GetBack();
++        uint64_t segDur = lastSeg->m_endPts - lastSeg->startPTS_;
++
++        size_t segPosDelay =
++            static_cast<size_t>((m_tree->m_liveDelay * current_rep_->GetTimescale()) / segDur);
++
++        //! @todo: hackish workaround, when segment duration is same of live delay, force at least 1 position delay
++        //! otherwise the current segment will be last available on the timeline,
++        //! therefore when GetNextSegment is executed will return nullptr and the below (todo) BUG condition stop the playback
++        if (segPosDelay == 0)
++          segPosDelay = 1;
++
++        if (segPos > segPosDelay)
++          segPos -= segPosDelay;
++        else
++        {
++          //! @todo: Unhandled! should fall on previous period (when exists)
++          //! since is needed change period all this code should be moved just after manifest parsing and before period init
++          segPos = 0;
++        }
+ 
+-      current_rep_->current_segment_ = current_rep_->Timeline().Get(segPos);
++        current_rep_->current_segment_ = current_rep_->Timeline().Get(segPos);
++      }
+     }
+     else if (m_startEvent == EVENT_TYPE::REP_CHANGE) // switching streams, align new stream segment no.
+     {
+diff --git a/src/common/LiveStart.h b/src/common/LiveStart.h
+new file mode 100644
+index 0000000..876dcf7
+--- /dev/null
++++ b/src/common/LiveStart.h
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include "Segment.h"
++
++#include <optional>
++
++namespace PLAYLIST
++{
++// Times are presentation seconds, not segment indices or representation ticks.
++struct LiveTimeline
++{
++  const CSegContainer& segments;
++  uint32_t timescale;
++  long double offset;
++
++  long double Time(uint64_t pts) const { return static_cast<long double>(pts) / timescale + offset; }
++};
++
++inline bool ValidLiveSegment(const CSegment* segment)
++{
++  return segment && !segment->IsInitialization() && segment->startPTS_ != NO_PTS_VALUE &&
++         segment->m_endPts != NO_PTS_VALUE && segment->m_endPts > segment->startPTS_;
++}
++
++// Prefer a segment covering the anchor. A small audio boundary tolerance avoids
++// choosing four seconds of preroll for an AAC boundary only a few ms after video.
++inline std::optional<size_t> FindLiveStart(const LiveTimeline& track, long double anchor,
++                                         long double boundaryTolerance = 0)
++{
++  if (!track.timescale)
++    return std::nullopt;
++  std::optional<size_t> selected, firstAfter, last;
++  for (size_t i = 0; i < track.segments.GetSize(); ++i)
++  {
++    const auto* segment = track.segments.Get(i);
++    if (!ValidLiveSegment(segment))
++      continue;
++    last = i;
++    const auto start = track.Time(segment->startPTS_);
++    if (start > anchor && !firstAfter)
++      firstAfter = i;
++    if (start <= anchor + boundaryTolerance && track.Time(segment->m_endPts) > anchor)
++      selected = i;
++  }
++  // Short/sliding windows or gaps may not contain the anchor. Do not recompute
++  // it for this track: clamp to its next available interval (or final interval).
++  return selected ? selected : firstAfter ? firstAfter : last;
++}
++
++inline std::optional<long double> MakeLiveStartAnchor(const LiveTimeline& reference,
++                                                     uint64_t delaySeconds)
++{
++  if (!reference.timescale)
++    return std::nullopt;
++  const CSegment* last = nullptr;
++  for (size_t i = 0; i < reference.segments.GetSize(); ++i)
++    if (ValidLiveSegment(reference.segments.Get(i)))
++      last = reference.segments.Get(i);
++  if (!last)
++    return std::nullopt;
++  const auto target = reference.Time(last->m_endPts) - static_cast<long double>(delaySeconds);
++  const auto position = FindLiveStart(reference, target);
++  // Start video on its segment boundary; other tracks map to this same time.
++  return position ? std::optional<long double>(reference.Time(reference.segments.Get(*position)->startPTS_))
++                  : std::nullopt;
++}
++
++inline const CSegment* LiveStartPredecessor(const LiveTimeline& track, size_t position)
++{
++  // AdaptiveStream consumes GetNextSegment(), so store the predecessor, not the
++  // selected segment. nullptr intentionally selects the first segment.
++  return position ? track.segments.Get(position - 1) : nullptr;
++}
++} // namespace PLAYLIST
+diff --git a/src/common/Period.h b/src/common/Period.h
+index e2a1a4a..82ba276 100644
+--- a/src/common/Period.h
++++ b/src/common/Period.h
+@@ -19,6 +19,7 @@
+ #endif
+ 
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -128,6 +129,11 @@ public:
+   void DecreasePSSHSetUsageCount(uint16_t pssh_set);
+   std::vector<PSSHSet>& GetPSSHSets() { return m_psshSets; }
+ 
++  // Shared DASH live-start presentation time. Access while holding the tree's
++  // update mutex; retain across manifest refreshes and reset with period lifetime.
++  std::optional<long double> m_liveStartAnchor;
++  std::mutex m_liveStartMutex;
++
+   // Make use of PLAYLIST::StreamType flags
+   uint32_t m_includedStreamType{0}; //! @todo: part of this need a rework
+ 

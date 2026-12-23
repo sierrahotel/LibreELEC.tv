@@ -4,8 +4,10 @@
 
 A new cache is **not required for correct playback**. After the source fix,
 a small initialization-only cache remains a reasonable optional optimization.
-First measure revision 21.5.26.7 on the Pi clients. This documentation change
-does not implement a cache or change startup concurrency.
+The latnc4 target capture confirmed revision 21.5.26.7 removed seven redundant
+video-init requests. Revision 21.5.26.8 addresses the separately observed DASH
+startup alignment issue with a [shared anchor](live-start-anchor.md). No cache
+or additional startup fetch concurrency has been implemented.
 
 ## Why the original repetition occurred
 

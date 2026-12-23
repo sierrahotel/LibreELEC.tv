@@ -2,7 +2,7 @@
 
 This guide documents upstream ISA **21.5.26-Omega** at commit
 `23408503aa0330e5b731977f451bbacf32992e4f`, with this project's LibreELEC
-broker patches and the project startup fix for package **21.5.26.7**. It describes
+broker patches and the project startup fixes for package **21.5.26.8**. It describes
 the inspected code, not every ISA release. The startup fix has native regression
 coverage; target playback validation is still pending.
 
@@ -20,6 +20,7 @@ paths. ISA does not provide the provider login or channel catalogue itself.
 | [Architecture](architecture.md) | Object ownership, data flow, buffers, workers and teardown |
 | [Broker integration](broker-integration.md) | Admission, bitrate selection, routing and ports |
 | [Startup and cache decision](startup-and-cache.md) | Duplicate requests, the source fix and remaining reuse opportunity |
+| [Live-start anchor](live-start-anchor.md) | Shared initial DASH track selection and rounding regression coverage |
 | [Maintenance](maintenance.md) | Source map, patch ownership, building, tests and diagnosis |
 
 ## Inputs and outputs

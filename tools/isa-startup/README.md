@@ -1,5 +1,10 @@
 # ISA startup initialization: stage 1
 
+Current package: **21.5.26.8**, adding the shared DASH live-start anchor in patch
+905. See [live-start-anchor.md](../../docs/isa/live-start-anchor.md) and run
+`run-live-start.py` for its 19 native regression cases. The stage-1 findings and
+17 initialization-record regressions below remain applicable.
+
 Status: source changes prepared for 21.5.26.7 and tested natively. Raspberry Pi
 build and playback validation remain pending.
 
