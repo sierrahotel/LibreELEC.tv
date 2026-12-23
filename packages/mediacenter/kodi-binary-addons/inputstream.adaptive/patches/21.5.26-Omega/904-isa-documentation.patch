@@ -1,0 +1,423 @@
+diff --git a/src/CompKodiProps.h b/src/CompKodiProps.h
+index 69e6dac..52ff4ca 100644
+--- a/src/CompKodiProps.h
++++ b/src/CompKodiProps.h
+@@ -139,6 +139,8 @@ public:
+ 
+   const std::map<std::string, DrmCfg>& GetDrmConfigs() const { return m_drmConfigs; }
+ 
++  // Per-playback media route supplied by the managed Kodi/addon integration.
++  // The separate bandwidth-broker endpoint is an ISA setting, not this value.
+   const std::string& GetBrokerRoute() const { return m_brokerRoute; }
+ 
+ private:
+diff --git a/src/Session.cpp b/src/Session.cpp
+index 3212a2e..0a2307f 100644
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -162,6 +162,9 @@ bool CSession::Initialize()
+   std::map<std::string, std::string> manifestHeaders = kodiProps.GetManifestHeaders();
+   bool isSessionOpened{false};
+ 
++  // Admission controls whether startup may fetch a manifest. A discovery grant
++  // is provisional; after parsing, ConfirmBrokerManifest reports the minimum
++  // video representation before period/track initialization continues.
+   m_reprChooser->ConfigureBroker(m_manifestUrl, &m_playbackStopping);
+   if (!m_reprChooser->WaitForBrokerAdmission())
+   {
+@@ -381,6 +384,9 @@ bool CSession::PreInitializeDRM(std::string& challengeB64,
+ 
+ bool CSession::InitializeDRM(bool addDefaultKID /* = false */)
+ {
++  // The work list is the period's protection records, not its selected tracks.
++  // Duplicate records can therefore repeat metadata extraction before Kodi has
++  // opened any track. CPeriod::InsertPSSHSet manages safe record reuse.
+   bool isSecureVideoSession{false};
+   m_cdmSessions.resize(m_adaptiveTree->m_currentPeriod->GetPSSHSets().size());
+ 
+@@ -631,7 +637,9 @@ bool CSession::InitializePeriod(bool isSessionOpened /* = false */)
+     return false;
+   }
+ 
+-  // create SESSION::STREAM objects. One for each AdaptationSet
++  // Rebuild exposed stream objects for this period. Automatic selection normally
++  // exposes one representation per adaptation set; manual modes can expose more.
++  // Creating these descriptors does not yet start every track's media download.
+   m_streams.clear();
+ 
+   if (!isPsshChanged)
+@@ -1122,6 +1130,9 @@ void CSession::SetVideoResolution(int width, int height, int maxWidth, int maxHe
+ 
+ bool CSession::GetNextSample(ISampleReader*& sampleReader)
+ {
++  // Readers can still be working asynchronously. Preserve the distinction
++  // between waiting for a sample and reaching the end of a period; the caller
++  // uses it to keep Kodi's demux loop responsive rather than force a stream end.
+   CStream* res{nullptr};
+   CStream* waiting{nullptr};
+ 
+@@ -1556,6 +1567,9 @@ bool CSession::ExtractStreamProtectionData(PLAYLIST::CPeriod::PSSHSet& sessionPs
+                                            std::vector<uint8_t>& initData,
+                                            std::vector<std::string_view> keySystems)
+ {
++  // Some manifests omit metadata needed to initialize the platform CDM. Probe
++  // the adaptation set's chosen representation through the normal stream/parser
++  // path; the result is metadata, not a persistent playback stream.
+   auto initialRepr = m_reprChooser->GetRepresentation(sessionPsshset.adaptation_set_);
+ 
+   CStream stream{m_adaptiveTree, sessionPsshset.adaptation_set_, initialRepr};
+@@ -1625,6 +1639,9 @@ bool CSession::ExtractStreamProtectionData(PLAYLIST::CPeriod::PSSHSet& sessionPs
+     }
+   }
+ 
++  // This local stream and its download buffers are discarded. OpenStream later
++  // creates its own reader, so the same init resource can legitimately be fetched
++  // again even after duplicate protection records have been eliminated.
+   stream.Disable();
+   return !initData.empty();
+ }
+diff --git a/src/Session.h b/src/Session.h
+index a765c49..0abd1b7 100644
+--- a/src/Session.h
++++ b/src/Session.h
+@@ -24,6 +24,15 @@ class Adaptive_CencSingleSampleDecrypter;
+ 
+ namespace SESSION
+ {
++/**
++ * Coordinates one playback's tree, representation chooser, streams and CDM
++ * sessions. Kodi owns the inputstream instance; the session owns the objects
++ * required to turn manifest entries into playable sample readers.
++ *
++ * Initialize() prepares metadata and admission. OpenStream in main.cpp starts
++ * the selected tracks later. RequestStop() is a cancellation signal shared with
++ * the tree/transports, rather than a synchronous worker-join operation.
++ */
+ class ATTR_DLL_LOCAL CSession : public adaptive::AdaptiveStreamObserver
+ {
+ public:
+diff --git a/src/SrvBroker.h b/src/SrvBroker.h
+index 309652f..d34fb48 100644
+--- a/src/SrvBroker.h
++++ b/src/SrvBroker.h
+@@ -37,7 +37,9 @@ class AdaptiveTree;
+ }
+ 
+ /*
+- * \brief Service broker is a singleton that give an easy access to the resources from anywhere in the code.
++ * \brief Internal service registry for settings, Kodi properties and resources.
++ * This singleton is unrelated to the external HLS bandwidth broker. Network
++ * admission is handled by CHOOSER::BrokerBandwidth; this class opens no listener.
+  */
+ class ATTR_DLL_LOCAL CSrvBroker
+ {
+diff --git a/src/Stream.cpp b/src/Stream.cpp
+index 2f39944..c238778 100644
+--- a/src/Stream.cpp
++++ b/src/Stream.cpp
+@@ -12,6 +12,9 @@ using namespace SESSION;
+ 
+ void CStream::Disable()
+ {
++  // Reader futures can be consuming AdaptiveStream buffers. Stop downloads,
++  // wait for readers, then dispose worker synchronization and parser objects.
++  // Reordering these steps can leave asynchronous readers using freed state.
+   if (m_isEnabled)
+   {
+     m_adStream.Disable();
+diff --git a/src/Stream.h b/src/Stream.h
+index ad2a15e..29e95a8 100644
+--- a/src/Stream.h
++++ b/src/Stream.h
+@@ -17,6 +17,11 @@
+ 
+ namespace SESSION
+ {
++/**
++ * Owns one exposed track/representation's AdaptiveStream, byte-stream adapter,
++ * container file and sample reader. A short-lived metadata probe can also use
++ * this type; equal URLs do not make buffers shared between CStream instances.
++ */
+ class ATTR_DLL_LOCAL CStream
+ {
+ public:
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index 8505278..79dcabd 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -120,6 +120,9 @@ bool adaptive::AdaptiveStream::DownloadSegment(const DownloadInfo& downloadInfo)
+ bool adaptive::AdaptiveStream::DownloadImpl(const DownloadInfo& downloadInfo,
+                                             std::vector<uint8_t>* downloadData)
+ {
++  // One HTTP response feeds either a caller-owned byte vector or this stream's
++  // segment buffer. OnDataArrived may process bytes before buffering them, so a
++  // future init-resource cache must distinguish HTTP bytes from processed data.
+   if (downloadInfo.m_url.empty() || m_tree->IsStopping())
+     return false;
+ 
+@@ -630,6 +633,9 @@ bool AdaptiveStream::parseIndexRange(PLAYLIST::CRepresentation* rep,
+ 
+ bool AdaptiveStream::start_stream(const uint64_t startPts)
+ {
++  // Used for initial opening, re-enabling and representation changes. Worker
++  // creation here is per AdaptiveStream, including temporary metadata probes;
++  // it is not governed by the host's number of physical CPU cores.
+   if (!current_rep_ || current_rep_->IsSubtitleFileStream())
+     return false;
+ 
+@@ -827,6 +833,9 @@ bool AdaptiveStream::start_stream(const uint64_t startPts)
+ 
+ bool AdaptiveStream::ensureSegment()
+ {
++  // Reader-side transition between buffered segments. The download worker and
++  // manifest updater share the timeline, so keep their existing synchronization
++  // even when a segment's bytes have already arrived.
+   // NOTE: Some demuxers may call ensureSegment more times to try make more attempts when it return false.
+   if (state_ != RUNNING)
+     return false;
+diff --git a/src/common/AdaptiveStream.h b/src/common/AdaptiveStream.h
+index 88cbf29..659dc12 100644
+--- a/src/common/AdaptiveStream.h
++++ b/src/common/AdaptiveStream.h
+@@ -49,6 +49,12 @@ enum class EVENT_TYPE
+     virtual void OnStreamChange(AdaptiveStream *stream) = 0;
+   };
+ 
++  /**
++   * Downloads and buffers segments for one selected adaptation/representation.
++   * A stream has its own download worker once started; sample-reader futures and
++   * the tree's manifest-update worker are separate execution contexts.
++   * Segment buffers belong to this object and do not form a session-wide cache.
++   */
+   class ATTR_DLL_LOCAL AdaptiveStream : public SampleReaderObserver
+   {
+   public:
+diff --git a/src/common/AdaptiveTree.cpp b/src/common/AdaptiveTree.cpp
+index ffcc416..acead2b 100644
+--- a/src/common/AdaptiveTree.cpp
++++ b/src/common/AdaptiveTree.cpp
+@@ -144,6 +144,9 @@ namespace adaptive
+                                        std::string_view iv /* = "" */)
+   {
+     CPeriod::PSSHSet psshSet;
++    // Parsers may call this once per representation. The period returns the
++    // record index stored on that representation and counts shared references;
++    // this layer records metadata and never caches downloaded initialization bytes.
+     psshSet.pssh_ = pssh;
+     psshSet.defaultKID_ = defaultKID;
+     psshSet.m_licenseUrl = licenseUrl;
+diff --git a/src/common/AdaptiveTree.h b/src/common/AdaptiveTree.h
+index 28b4b99..628052e 100644
+--- a/src/common/AdaptiveTree.h
++++ b/src/common/AdaptiveTree.h
+@@ -101,6 +101,8 @@ public:
+   /*!
+    * \brief Performs operations to stop running process and release resources.
+    */
++  // Join manifest updates before destroying parser-specific tree state. Streams
++  // borrow period/adaptation/representation pointers from this tree.
+   virtual void Uninitialize();
+   void SetPlaybackStopFlag(const std::atomic<bool>& flag) { m_playbackStopping = &flag; }
+   const std::atomic<bool>* GetPlaybackStopFlag() const { return m_playbackStopping; }
+diff --git a/src/common/BrokerBandwidth.cpp b/src/common/BrokerBandwidth.cpp
+index be17b85..80f0dc5 100644
+--- a/src/common/BrokerBandwidth.cpp
++++ b/src/common/BrokerBandwidth.cpp
+@@ -62,6 +62,9 @@ std::optional<CHOOSER::BudgetReply> SendRequest(const std::string& url,
+   curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+   curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
+   curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, "");
++  // Reach the configured broker directly, independently of Kodi's media route.
++  // Routing this control request through the media proxy would add a dependency
++  // on the transport whose capacity this request is trying to obtain.
+   curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "*");
+   curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 300L);
+   curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 800L);
+@@ -282,6 +285,9 @@ bool BrokerBandwidth::Refresh()
+ 
+ bool BrokerBandwidth::ConfirmMinimum(uint32_t lowestVideoBps)
+ {
++  // Manifest discovery is not permission to start media. Confirm the parsed
++  // minimum against the video's 90% allowance, obtaining full admission if the
++  // provisional grant or existing allocation does not already suffice.
+   m_lowestVideoBps.store(lowestVideoBps);
+   // Parsing the mandatory manifest populates this value without an extra RPC
+   // when the admitted allocation already suffices.
+@@ -305,6 +311,8 @@ bool BrokerBandwidth::ConfirmMinimum(uint32_t lowestVideoBps)
+ 
+ void BrokerBandwidth::Renew()
+ {
++  // This is the current one-second lease polling loop. It is independent of
++  // segment downloads; more than six seconds without a valid reply revokes playback.
+   auto lastReply = std::chrono::steady_clock::now();
+   std::unique_lock<std::mutex> lock(m_mutex);
+   while (!m_wakeup.wait_for(lock, std::chrono::seconds(1), [this] { return m_stopping.load(); }))
+diff --git a/src/common/BrokerBandwidth.h b/src/common/BrokerBandwidth.h
+index c037f6a..6dadbc3 100644
+--- a/src/common/BrokerBandwidth.h
++++ b/src/common/BrokerBandwidth.h
+@@ -19,6 +19,12 @@ namespace CHOOSER
+ enum class AdmissionState { Waiting, Discovering, Admitted, Rejected, Revoked };
+ struct BudgetReply { AdmissionState state; uint32_t limit; };
+ 
++/**
++ * External HLS-broker control client: admission, rendition budget and release.
++ * It sends small authenticated lease requests, never CDN media. A session has
++ * a renewal worker; completed leases use an addon-wide best-effort release queue.
++ * Limits are bits/second for selection and do not describe HTTP burst pacing.
++ */
+ class BrokerBandwidth
+ {
+ public:
+diff --git a/src/common/ChooserDefault.cpp b/src/common/ChooserDefault.cpp
+index 1c3c8f9..55c310b 100644
+--- a/src/common/ChooserDefault.cpp
++++ b/src/common/ChooserDefault.cpp
+@@ -245,6 +245,9 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
+     measured = m_bandwidthCurrent;
+   }
+   const uint32_t brokerLimit = m_brokerBandwidth ? m_brokerBandwidth->Limit() : 0;
++  // The broker ceiling constrains measured/user-limited bandwidth; it does not
++  // replace the startup estimate with the full allocation. All values are bps.
++  // Transport bursts are paced by the external broker, outside this chooser.
+   if (brokerLimit)
+   {
+     if (available == 0)
+@@ -255,6 +258,8 @@ PLAYLIST::CRepresentation* CRepresentationChooserDefault::GetNextRepresentation(
+   }
+   uint32_t bandwidth;
+ 
++  // Reserve headroom when translating total available bandwidth to a track's
++  // representation bitrate. This is a selection allowance, not a socket cap.
+   // From bandwidth take in consideration:
+   // 90% of bandwidth for video - 10 % for other
+   if (isVideoStreamType)
+diff --git a/src/common/Period.h b/src/common/Period.h
+index f885fff..e2a1a4a 100644
+--- a/src/common/Period.h
++++ b/src/common/Period.h
+@@ -102,7 +102,9 @@ public:
+     static constexpr uint32_t MEDIA_VIDEO = 1;
+     static constexpr uint32_t MEDIA_AUDIO = 2;
+ 
+-    // Custom comparator for std::find
++    // Protection-metadata comparison also used when comparing periods for reuse.
++    // Insertion adds adaptation-set, mode and URL constraints in Period.cpp;
++    // pointer identity must not be added here without reviewing period changes.
+     bool operator==(const PSSHSet& other) const
+     {
+       return media_ == other.media_ && pssh_ == other.pssh_ && defaultKID_ == other.defaultKID_ &&
+@@ -115,7 +117,7 @@ public:
+     std::string defaultKID_;
+     std::string iv;
+     uint32_t media_{0};
+-    // Specify how many times the same PSSH is used between AdaptationSets or Representations
++    // Playlist-reference count, not a count of clients, downloads or CDM keys.
+     uint32_t m_usageCount{0};
+     CryptoMode m_cryptoMode{CryptoMode::NONE};
+     CAdaptationSet* adaptation_set_{nullptr};
+diff --git a/src/main.cpp b/src/main.cpp
+index a9c2eeb..dee3fab 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -35,6 +35,9 @@ ADDON_STATUS CInputStreamAdaptive::CreateInstance(const kodi::addon::IInstanceIn
+ 
+ bool CInputStreamAdaptive::Open(const kodi::addon::InputstreamProperty& props)
+ {
++  // Open prepares the session, manifest and exposed stream descriptions. Kodi
++  // opens the selected tracks later through OpenStream; success here is not a
++  // first-picture timestamp and does not mean media buffers are already full.
+   LOG::Log(LOGDEBUG, "Open()");
+ 
+   std::string url = props.GetURL();
+@@ -55,6 +58,8 @@ bool CInputStreamAdaptive::Open(const kodi::addon::InputstreamProperty& props)
+ 
+ void CInputStreamAdaptive::Close(void)
+ {
++  // Remove the public session reference before signalling cancellation. Shared
++  // owners keep the session alive while cancellation and cleanup complete.
+   LOG::Log(LOGDEBUG, "Close()");
+   if (auto session = std::atomic_exchange(&m_session, std::shared_ptr<CSession>{}))
+     session->RequestStop();
+@@ -253,6 +258,8 @@ bool CInputStreamAdaptive::OpenStream(int streamid)
+ 
+   m_session->PrepareStream(stream);
+ 
++  // This is the real playback stream. A metadata probe made during session
++  // initialization used a different CStream and did not transfer its buffers.
+   stream->m_adStream.start_stream(m_lastPts);
+   stream->SetAdByteStream(std::make_unique<CAdaptiveByteStream>(&stream->m_adStream));
+ 
+@@ -339,6 +346,9 @@ bool CInputStreamAdaptive::OpenStream(int streamid)
+ 
+ DEMUX_PACKET* CInputStreamAdaptive::DemuxRead(void)
+ {
++  // Kodi pulls samples here. A temporary wait can produce an empty packet;
++  // representation changes use a stream-change packet and period completion
++  // can initialize the next period. These are distinct from terminal playback.
+   if (!m_session || m_session->IsStopping())
+     return NULL;
+ 
+diff --git a/src/samplereader/SampleReader.h b/src/samplereader/SampleReader.h
+index 8f00674..5c89999 100644
+--- a/src/samplereader/SampleReader.h
++++ b/src/samplereader/SampleReader.h
+@@ -93,6 +93,8 @@ public:
+    */
+   void ReadSampleAsync()
+   {
++    // Parsing/sampling runs independently of AdaptiveStream's HTTP worker. The
++    // owner must wait for this future before resetting or destroying the stream.
+     m_readSampleAsyncState = std::async(std::launch::async, &ISampleReader::ReadSample, this);
+   }
+ 
+diff --git a/src/utils/CurlUtils.cpp b/src/utils/CurlUtils.cpp
+index 72d8c12..dbc8d8a 100644
+--- a/src/utils/CurlUtils.cpp
++++ b/src/utils/CurlUtils.cpp
+@@ -192,6 +192,8 @@ UTILS::CURL::CUrl::CUrl(std::string_view url, const std::atomic<bool>* stopping)
+   {
+     auto& kodiProps = CSrvBroker::GetKodiProps();
+ 
++    // Only eligible local HTTP relays use the cancellable direct-libcurl path.
++    // External URLs remain on Kodi VFS, where the managed route is applied.
+     if (stopping && !kodiProps.GetConfig().internalCookies && LoopbackTransfer::Supports(url))
+     {
+ #ifndef INPUTSTREAM_TEST_BUILD
+@@ -251,6 +253,8 @@ int UTILS::CURL::CUrl::Open(bool isMediaStream /* = false */)
+     m_loopback.reset();
+   }
+   unsigned int flags = ADDON_READ_NO_CACHE | ADDON_READ_CHUNKED;
++  // VFS is opened without its content cache. A reused TCP connection therefore
++  // does not imply that a later CStream can reuse an earlier init response body.
+   if (isMediaStream)
+     flags |= ADDON_READ_AUDIO_VIDEO;
+ 
+diff --git a/src/utils/CurlUtils.h b/src/utils/CurlUtils.h
+index f7923bf..eb03fec 100644
+--- a/src/utils/CurlUtils.h
++++ b/src/utils/CurlUtils.h
+@@ -117,6 +117,8 @@ public:
+   bool IsEOF();
+ 
+ private:
++  // Optional cancellable local-relay transfer. Each CUrl owns one request;
++  // connection reuse, cookies and stream buffers are separate from body caching.
+   std::unique_ptr<LoopbackTransfer> m_loopback;
+   kodi::vfs::CFile m_file;
+   size_t m_bytesRead{0};
+diff --git a/src/utils/LoopbackTransfer.h b/src/utils/LoopbackTransfer.h
+index f26f8f1..da09f19 100644
+--- a/src/utils/LoopbackTransfer.h
++++ b/src/utils/LoopbackTransfer.h
+@@ -14,7 +14,9 @@
+ namespace UTILS::CURL
+ {
+ // Kodi's VFS curl handle cannot be interrupted by an add-on. Use this
+-// transport for cancellable HTTP GETs to a local DASH relay.
++// transport for cancellable HTTP GETs to a local DASH relay. Multi polling runs
++// on the caller's thread; this class adds no download worker of its own. Its
++// response buffer serves one request and is not shared with later transfers.
+ class LoopbackTransfer
+ {
+ public:

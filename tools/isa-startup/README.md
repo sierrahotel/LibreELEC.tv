@@ -1,0 +1,130 @@
+# ISA startup initialization: stage 1
+
+Status: implemented and tested locally; not published or built for Raspberry Pi.
+
+The [ISA developer guide](../../docs/isa/README.md) covers the wider architecture,
+interfaces, routing, threading and the remaining initialization-cache opportunity.
+
+## Repository ownership
+
+Keep this first fix in the existing LibreELEC.tv ISA patch series. LibreELEC is
+the canonical build and deployment entry point. The ISA source checkout used for
+development is a work area, not an independently maintained published fork.
+
+The change is based on the published `feature/v4-kodi-routing` branch at
+`c5ed01deada0c3c5849acced1e0fbfb26fb68864`. It retains the upstream ISA source
+and all three deployed broker patches, then adds
+`903-startup-initialization.patch`. The separate
+`904-isa-documentation.patch` adds source comments without changing executable
+code. The package revision becomes 7, producing ISA addon version `21.5.26.7`
+when built.
+
+For sustained ISA development, a dedicated ISA fork can become the sole source
+of ISA changes, with LibreELEC pinning an immutable commit and matching source
+archive checksum. At that transition, remove the equivalent patches from
+LibreELEC and retire their staging copies. Do not maintain the same change both
+in a fork and as a separately edited patch.
+
+Use this updated LibreELEC package directly. The older hls-broker preparation
+script still stages package revision 6; it is not the deployment entry point for
+this trial.
+
+## Cause and change
+
+`CPeriod::InsertPSSHSet` finds matching initialization metadata, but when its
+usage count is positive the existing `else` branch appends a duplicate record.
+DASH representation parsing calls this method once per representation.
+`CSession::InitializeDRM` subsequently processes each resulting record. When
+metadata must be extracted from a stream, each duplicate can trigger another
+temporary stream using the same selected representation.
+
+The patch reuses matching active records and increments their usage count.
+Matching also requires the same adaptation-set object and encryption mode.
+The existing metadata comparison continues to distinguish media types, PSSH
+data, key identifiers and IVs. URL-based sessions retain their existing separate
+record behavior, and the reserved unencrypted entry remains separate.
+
+The functional startup fix is limited to playlist initialization-record management in
+`src/common/Period.cpp`. It introduces no download cache or additional threads.
+It leaves license acquisition and the cryptographic implementation intact.
+
+## Expected effect on the supplied capture
+
+In latnc3, Channel 5 creates eight temporary video streams that download the same
+1,484-byte init URL, then downloads it once more when the selected video opens.
+This source fix is expected to reduce the eight temporary probes to one. The
+seven redundant probe downloads took 2.723 seconds in that capture.
+
+The final selected-stream initialization download remains, as do initialization
+probes for distinct audio tracks. The roughly 3.5 seconds previously measured for
+all repeated selected video/audio fetches is therefore not the expected saving
+from this patch alone. Actual startup improvement must be measured on Kodi.
+
+Channel 4 and Kayo should be included in target regression testing for normal
+startup and subsequent quality changes; their supplied logs do not show the same
+repeated init downloads.
+
+## Local validation
+
+The test runner compiles the actual ISA `Period.cpp`, `CommonSegAttribs.cpp` and
+`CommonAttribs.cpp`, with their real playlist headers and upstream Kodi test
+stubs. It does not duplicate the insertion algorithm in a model.
+
+17 cases cover matching representations, missing metadata, distinct adaptation
+sets, media types, key IDs, PSSH data, IVs, encryption modes, URL-based sessions,
+reserved entry zero, reference-count release/reactivation, removal of every
+representation referring to an invalid record, period isolation, interleaved
+records, and eight video renditions with two distinct audio tracks.
+
+Run against the ISA source after the LibreELEC patch series is applied:
+
+```sh
+python3 tools/isa-startup/run-regression.py \
+  --source /path/to/patched/inputstream.adaptive \
+  --kodi-include /path/to/kodi/xbmc/addons/kodi-dev-kit/include
+```
+
+To demonstrate the pre-fix failure, add `--compare-ref REF`, where REF is a Git
+ref in that ISA checkout before patch 903. Add `--sanitize` for AddressSanitizer
+and UndefinedBehaviorSanitizer. In a traced container where LeakSanitizer cannot
+run, set `ASAN_OPTIONS=detect_leaks=0`; this does not perform leak checking.
+
+Recorded local results:
+
+- Original code: 12/17 cases passed; five assertions reproduced the duplication.
+- Patched code: 17/17 passed.
+- AddressSanitizer and UndefinedBehaviorSanitizer: 17/17 passed with leak checking
+  disabled because this executor uses tracing.
+- Fresh application of patches 900, 901, 902 and 903: clean, and produced the
+  exact `Period.cpp` used in testing.
+- Package shell syntax and Python runner compilation: passed.
+
+Compiler: GCC 14.2.0, x86-64. Kodi SDK checkout:
+`a3a448d26b8d560a65655dab2cd122994dc4e146`.
+Upstream ISA: `23408503aa0330e5b731977f451bbacf32992e4f`, tag
+`21.5.26-Omega`. The source and package work areas contain the relevant files
+retrieved from verified upstream blobs and the published LibreELEC package;
+they are not full LibreELEC build trees.
+
+This is native playlist-code regression coverage. A full ISA build, DASH parser
+suite, CDM playback, Raspberry Pi execution, and live startup timings were not
+run here.
+
+## Target validation
+
+Apply the package change to the full LibreELEC checkout and build:
+
+```sh
+PROJECT=RPi DEVICE=RPi4 ARCH=aarch64 scripts/create_addon inputstream.adaptive
+```
+
+Install `inputstream.adaptive-21.5.26.7.zip` and restart Kodi. Repeat Channel 4,
+Channel 5 and direct Kayo starts. Check init-request counts, addon-to-demuxer and
+renderer timings, normal license success, quality changes, and channel changes.
+Then test several clients starting regional channels together while another
+client continues playback. Record CPU usage on the Intel broker and Pi 3B+
+3proxy host alongside the Kodi logs.
+
+Return to revision 6 if the target tests reveal a regression. Continue with
+remaining initialization reuse or bounded parallel fetching only after this
+stage has been assessed on the clients.

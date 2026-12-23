@@ -1,0 +1,41 @@
+diff --git a/src/common/Period.cpp b/src/common/Period.cpp
+index c8cfac6..9272ac6 100644
+--- a/src/common/Period.cpp
++++ b/src/common/Period.cpp
+@@ -45,20 +45,27 @@ uint16_t PLAYLIST::CPeriod::InsertPSSHSet(const PSSHSet& psshSet)
+ 
+   if (psshSet.m_licenseUrl.empty())
+   {
+-    // Find the psshSet by skipping the first one of the list (for unencrypted streams)
+-    // note that PSSHSet struct has a custom comparator for std::find
+-    itPssh = std::find(m_psshSets.begin() + 1, m_psshSets.end(), psshSet);
++    // Representation parsing can insert the same protection data repeatedly. Share
++    // it only within the same adaptation set and encryption mode: initialization
++    // data may need to be read from that adaptation set's selected representation.
++    // Keep the reserved, unencrypted entry and URL-based sessions separate.
++    itPssh = std::find_if(m_psshSets.begin() + 1, m_psshSets.end(),
++                          [&psshSet](const PSSHSet& existing)
++                          {
++                            return existing == psshSet && existing.m_licenseUrl.empty() &&
++                                   existing.adaptation_set_ == psshSet.adaptation_set_ &&
++                                   existing.m_cryptoMode == psshSet.m_cryptoMode;
++                          });
+   }
+ 
+-  if (itPssh != m_psshSets.end() && itPssh->m_usageCount == 0)
++  if (itPssh == m_psshSets.end())
+   {
+-    // If the existing psshSet is not used, replace it with the new one
+-    *itPssh = psshSet;
++    itPssh = m_psshSets.insert(m_psshSets.end(), psshSet);
+   }
+-  else
++  else if (itPssh->m_usageCount == 0)
+   {
+-    // Add a new PsshSet
+-    itPssh = m_psshSets.insert(m_psshSets.end(), psshSet);
++    // If the existing psshSet is not used, replace it with the new one
++    *itPssh = psshSet;
+   }
+ 
+   itPssh->m_usageCount++;
