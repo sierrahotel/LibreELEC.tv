@@ -1,3 +1,10 @@
+Revision 16 adds `run-license-failure.py`: 40 diagnostic/initialisation checks
+with production helper, constructor, HTTP-failure and factory code plus controlled
+HTTP/CDM/Kodi doubles. They also pass ASan/UBSan; the original code fails the
+initial HTTP rejection control. Together with the existing suites, there are
+108 startup regression cases plus 40 new checks. See
+[licence failure scope and target checks](../../docs/isa/license-failures.md).
+
 Revision 15 adds `run-manifest-lock.py`: 18 production updater/DASH phase and
 merge cases with controlled HTTP/parser doubles, also passing ASan/UBSan with
 leak checking disabled. Combined with the 90 active regressions: 108 native cases.

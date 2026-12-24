@@ -17,10 +17,11 @@ second independently maintained deployment branch.
 | 906 | `906-dash-startup-downloads.patch` | Two original HTTP requests for independent DASH metadata probes, with bounded staging |
 | 907 | `907-first-media-priming.patch` | Prime selected playback A/V media before reader waits, using existing workers |
 | 908 | `908-dash-manifest-lock.patch` | Snapshot/fetch/apply periodic DASH updates without blocking readers during HTTP |
+| 909 | `909-license-failure-reporting.patch` | Safe optional diagnostics and early rejection of a failed initial licence HTTP exchange |
 
 Patches live under
 `packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/`.
-The recipe retains upstream 21.5.26 and sets package revision 12. Patch 904 changes
+The recipe retains upstream 21.5.26 and sets package revision 16. Patch 904 changes
 comments only; it introduces no additional behavior beyond the prepared revision-7
 startup fix. Patch 905 adds the [live-start anchor](live-start-anchor.md).
 Patch 906 now adds [startup concurrency](startup-concurrency.md). The former
@@ -160,3 +161,8 @@ Removing the Kodi patch from the next image rebuild removes the unused code.
 Revision 15 adds the independent DASH manifest-lock change, bringing the active
 stack to nine patches (900–908). Its new 908 filename differs from the retired
 .13 patch. See [scope, tests and target validation](manifest-lock.md).
+
+Revision 16 adds patch 909, bringing the stack to ten patches (900–909). It
+preserves .15 transport/concurrency and changes no provider selection, licence
+request headers/payloads, broker policy or thread counts. See
+[licence failure diagnostics and target checks](license-failures.md).

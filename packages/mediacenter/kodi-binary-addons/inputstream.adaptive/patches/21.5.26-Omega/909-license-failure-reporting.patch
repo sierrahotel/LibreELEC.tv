@@ -1,0 +1,344 @@
+diff --git a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
+index fe12e32..c20bf32 100644
+--- a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
++++ b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
+@@ -341,10 +341,22 @@ msgctxt "#30990"
+ msgid "Bandwidth broker URL"
+ msgstr ""
+ 
++msgctxt "#30242"
++msgid "Log safe license failure diagnostics"
++msgstr ""
++
++msgctxt "#30243"
++msgid "On a failed Widevine license request, read at most 4 KiB of the error response and log recognized error categories, numeric error codes and explicit header presence. Raw response text, request URLs, header values and license data are not logged. Disabled by default."
++msgstr ""
++
+ msgctxt "#30991"
+ msgid "Bandwidth broker token"
+ msgstr ""
+ 
++msgctxt "#30244"
++msgid "Playback could not start: the DRM license request was rejected (HTTP {status})."
++msgstr ""
++
+ msgctxt "#30992"
+ msgid "Bandwidth broker manifest URL prefix"
+ msgstr ""
+diff --git a/inputstream.adaptive/resources/settings.xml.in b/inputstream.adaptive/resources/settings.xml.in
+index b5ea87b..399c93a 100644
+--- a/inputstream.adaptive/resources/settings.xml.in
++++ b/inputstream.adaptive/resources/settings.xml.in
+@@ -265,6 +265,11 @@
+         </setting>
+       </group>
+       <group id="debug" label="30237">
++        <setting id="debug.license.failures" type="boolean" label="30242" help="30243">
++          <level>0</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="debug.save.manifest" type="boolean" label="30238" help="30239">
+           <level>0</level>
+           <default>false</default>
+diff --git a/src/CompSettings.cpp b/src/CompSettings.cpp
+index 86667d6..2c1a097 100644
+--- a/src/CompSettings.cpp
++++ b/src/CompSettings.cpp
+@@ -139,3 +139,8 @@ bool ADP::SETTINGS::CCompSettings::IsDebugManifest() const
+ {
+   return kodi::addon::GetSettingBoolean("debug.save.manifest");
+ }
++
++bool ADP::SETTINGS::CCompSettings::IsDebugLicenseFailures() const
++{
++  return kodi::addon::GetSettingBoolean("debug.license.failures");
++}
+diff --git a/src/CompSettings.h b/src/CompSettings.h
+index 75a29b8..22f2002 100644
+--- a/src/CompSettings.h
++++ b/src/CompSettings.h
+@@ -75,6 +75,7 @@ public:
+   std::string GetDecrypterPath() const; // Widevine decrypter binary path
+ 
+   bool IsDebugLicense() const;
++  bool IsDebugLicenseFailures() const;
+   bool IsDebugManifest() const;
+ };
+ 
+diff --git a/src/decrypters/widevine/LicenseFailure.h b/src/decrypters/widevine/LicenseFailure.h
+new file mode 100644
+index 0000000..868446a
+--- /dev/null
++++ b/src/decrypters/widevine/LicenseFailure.h
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include <rapidjson/document.h>
++#include <algorithm>
++#include <cctype>
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace DRM::LICENSE_FAILURE
++{
++constexpr size_t MAX_ERROR_BYTES = 4096;
++
++inline std::string Lower(std::string_view value)
++{
++  std::string result(value);
++  std::transform(result.begin(), result.end(), result.begin(),
++                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++  return result;
++}
++
++// Only fixed labels escape this classifier. Never return a server-supplied
++// message: even an apparently harmless error can echo tokens or signed URLs.
++inline std::string Category(std::string_view value)
++{
++  const std::string text = Lower(value);
++  for (const auto& item : {
++           std::pair<const char*, const char*>{"expired", "expired"},
++           {"missing authorization", "missing_authorization"},
++           {"missing_authorization", "missing_authorization"},
++           {"invalid token", "invalid_token"}, {"invalid_token", "invalid_token"},
++           {"authenticate", "authentication"}, {"authentication", "authentication"},
++           {"unsupported device", "unsupported_device"},
++           {"device not supported", "unsupported_device"},
++           {"security level", "security_policy"}, {"security_level", "security_policy"},
++           {"not entitled", "entitlement"}, {"entitlement", "entitlement"},
++           {"geo", "geographic_restriction"}, {"country", "geographic_restriction"},
++           {"forbidden", "forbidden"}, {"denied", "denied"}})
++    if (text.find(item.first) != std::string::npos)
++      return item.second;
++  return "unclassified";
++}
++
++inline std::string NumericCode(const rapidjson::Value& value)
++{
++  // Restrict output to small numeric error codes, not arbitrary strings,
++  // correlation IDs, request IDs or opaque provider error objects.
++  if (value.IsUint() && value.GetUint() <= 99999999)
++    return std::to_string(value.GetUint());
++  if (value.IsString() && value.GetStringLength() > 0 && value.GetStringLength() <= 8)
++  {
++    const std::string code(value.GetString(), value.GetStringLength());
++    if (std::all_of(code.begin(), code.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
++      return code;
++  }
++  return "omitted";
++}
++
++inline void InspectObject(const rapidjson::Value& value, std::string& code,
++                          std::string& category, unsigned depth = 0)
++{
++  if (!value.IsObject() || depth > 2)
++    return;
++  for (auto member = value.MemberBegin(); member != value.MemberEnd(); ++member)
++  {
++    const std::string name = Lower({member->name.GetString(), member->name.GetStringLength()});
++    if (name == "code" || name == "errorcode" || name == "error_code")
++    {
++      if (code == "omitted") code = NumericCode(member->value);
++    }
++    if (name == "message" || name == "error" || name == "errormessage" ||
++        name == "error_description" || name == "description")
++    {
++      if (member->value.IsString() && category == "unclassified")
++        category = Category({member->value.GetString(), member->value.GetStringLength()});
++      else if (name == "error")
++        InspectObject(member->value, code, category, depth + 1);
++    }
++  }
++}
++
++inline std::string DescribeBody(std::string_view body, std::string_view contentType)
++{
++  if (body.empty()) return "body_format=empty server_code=omitted category=unclassified";
++  // This helper is also bounded when used outside the transport path.
++  body = body.substr(0, MAX_ERROR_BYTES);
++  const std::string type = Lower(contentType.substr(0, 128));
++  if (type.find("json") != std::string::npos)
++  {
++    rapidjson::Document doc;
++    doc.Parse<rapidjson::kParseValidateEncodingFlag | rapidjson::kParseIterativeFlag>(body.data(), body.size());
++    std::string code = "omitted", category = "unclassified";
++    if (doc.HasParseError())
++      return "body_format=unparseable_json server_code=omitted category=unclassified";
++    InspectObject(doc, code, category);
++    return "body_format=json server_code=" + code + " category=" + category;
++  }
++  if (type.find("text/") == 0)
++    return "body_format=text server_code=omitted category=" + Category(body);
++  return "body_format=binary_or_unknown server_code=omitted category=unclassified";
++}
++
++struct HeaderPresence
++{
++  unsigned mask{0};
++  void Add(std::string_view name)
++  {
++    const std::string lower = Lower(name);
++    const char* names[] = {"content-type", "user-agent", "origin", "referer", "authorization", "cookie"};
++    for (unsigned i = 0; i < 6; ++i)
++      if (lower == names[i]) mask |= 1u << i;
++  }
++  std::string Describe() const
++  {
++    std::string result;
++    const char* names[] = {"content_type", "user_agent", "origin", "referer", "authorization", "cookie"};
++    for (unsigned i = 0; i < 6; ++i)
++      result += std::string(i ? " " : "") + names[i] + "=" + ((mask & (1u << i)) ? "present" : "not_explicit");
++    return result;
++  }
++};
++} // namespace DRM::LICENSE_FAILURE
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+index b4ffbe2..d41e165 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+@@ -7,8 +7,10 @@
+  */
+ 
+ #include "WVCencSingleSampleDecrypter.h"
++#include "LicenseFailure.h"
+ 
+ #include "CompSettings.h"
++#include "CompKodiProps.h"
+ #include "SrvBroker.h"
+ #include "CdmDecryptedBlock.h"
+ #include "CdmFixedBuffer.h"
+@@ -27,10 +29,43 @@
+ #include "utils/log.h"
+ 
+ #include <mutex>
++#include <array>
+ #include <thread>
+ 
+ using namespace UTILS;
+ 
++namespace
++{
++void ReportLicenseHttpFailure(CURL::CUrl& file, int status, bool certificate,
++                              const DRM::LICENSE_FAILURE::HeaderPresence& headers)
++{
++  if (!CSrvBroker::GetSettings().IsDebugLicenseFailures())
++    return;
++  // Do not read a successful licence, retry a request, or expose any raw data.
++  // One bounded read only; the existing Kodi VFS transport timeout still applies.
++  try
++  {
++    std::array<char, DRM::LICENSE_FAILURE::MAX_ERROR_BYTES> buffer{};
++    size_t read = 0;
++    CURL::ReadStatus readStatus = CURL::ReadStatus::ERROR;
++    if (status >= 400)
++      readStatus = file.ReadChunk(buffer.data(), buffer.size(), read);
++    if (read > buffer.size()) read = buffer.size();
++    const std::string summary = DRM::LICENSE_FAILURE::DescribeBody(
++        {buffer.data(), read}, file.GetResponseHeader("content-type"));
++    LOG::Log(LOGERROR, "[license-failure] phase=%s http=%i bytes=%u limit_reached=%i read_error=%i internal_cookies=%i %s %s",
++             certificate ? "certificate" : "license", status, static_cast<unsigned>(read),
++             read == buffer.size(), readStatus == CURL::ReadStatus::ERROR,
++             CSrvBroker::GetKodiProps().GetConfig().internalCookies,
++             headers.Describe().c_str(), summary.c_str());
++  }
++  catch (...)
++  {
++    LOG::Log(LOGERROR, "[license-failure] Diagnostic response unavailable; raw details omitted");
++  }
++}
++} // namespace
++
+ void CWVCencSingleSampleDecrypter::SetSession(const char* session,
+                                               uint32_t sessionSize,
+                                               const uint8_t* data,
+@@ -128,6 +163,11 @@ CWVCencSingleSampleDecrypter::CWVCencSingleSampleDecrypter(CWVCdmAdapter& drm,
+ 
+   while (m_challenge.GetDataSize() > 0 && SendSessionMessage())
+     ;
++  // Fail only on an explicit HTTP rejection of the initial exchange. An empty
++  // key list alone is not terminal: CDM callbacks and later keys can be async.
++  // Renewal failures on an already-playing session do not execute this path.
++  if (m_licenseHttpFailureStatus >= 400)
++    CloseSessionId();
+ }
+ 
+ CWVCencSingleSampleDecrypter::~CWVCencSingleSampleDecrypter()
+@@ -317,6 +357,7 @@ bool CWVCencSingleSampleDecrypter::SendSessionMessage()
+   bool serverCertRequest;
+ 
+   //Process headers
++  DRM::LICENSE_FAILURE::HeaderPresence headerPresence;
+   std::vector<std::string> headers{StringUtils::Split(blocks[1], '&')};
+   for (std::string& headerStr : headers)
+   {
+@@ -331,6 +372,7 @@ bool CWVCencSingleSampleDecrypter::SendSessionMessage()
+         value = STRING::URLDecode(header[1]);
+       }
+       file.AddHeader(header[0].c_str(), value.c_str());
++      headerPresence.Add(header[0]);
+     }
+   }
+ 
+@@ -470,6 +512,9 @@ bool CWVCencSingleSampleDecrypter::SendSessionMessage()
+   if (statusCode == -1 || statusCode >= 400)
+   {
+     LOG::Log(LOGERROR, "License server returned failure (HTTP error %i)", statusCode);
++    if (statusCode >= 400)
++      m_licenseHttpFailureStatus = statusCode;
++    ReportLicenseHttpFailure(file, statusCode, serverCertRequest, headerPresence);
+     return false;
+   }
+ 
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
+index dd82a23..acf3940 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
+@@ -42,6 +42,9 @@ public:
+                        uint32_t media,
+                        DecrypterCapabilites& caps);
+   virtual const char* GetSessionId() override;
++  // A created CDM session is not proof that the initial HTTP licence exchange
++  // succeeded. This status is consumed by the factory before playback starts.
++  int GetLicenseHttpFailureStatus() const { return m_licenseHttpFailureStatus; }
+   void CloseSessionId();
+   AP4_DataBuffer GetChallengeData();
+ 
+@@ -91,6 +94,7 @@ private:
+ 
+   CWVCdmAdapter& m_wvCdmAdapter;
+   std::string m_strSession;
++  int m_licenseHttpFailureStatus{0};
+   std::vector<uint8_t> m_pssh;
+   AP4_DataBuffer m_challenge;
+   std::vector<uint8_t> m_defaultKeyId;
+diff --git a/src/decrypters/widevine/WVDecrypter.cpp b/src/decrypters/widevine/WVDecrypter.cpp
+index c67fa08..9f53c3b 100644
+--- a/src/decrypters/widevine/WVDecrypter.cpp
++++ b/src/decrypters/widevine/WVDecrypter.cpp
+@@ -17,6 +17,7 @@
+ #include "utils/log.h"
+ 
+ #include <kodi/Filesystem.h>
++#include <kodi/General.h>
+ 
+ using namespace DRM;
+ using namespace UTILS;
+@@ -64,6 +65,15 @@ Adaptive_CencSingleSampleDecrypter* CWVDecrypter::CreateSingleSampleDecrypter(
+       *m_WVCdmAdapter, initData, defaultKeyId, skipSessionMessage, cryptoMode, this);
+   if (!decrypter->GetSessionId())
+   {
++    const int status = decrypter->GetLicenseHttpFailureStatus();
++    if (status >= 400)
++    {
++      // InitializeDRM stops at this failure, so notify once here, never on
++      // each failed sample or from an asynchronous renewal callback.
++      std::string message = kodi::addon::GetLocalizedString(30244);
++      StringUtils::Replace(message, "{status}", std::to_string(status));
++      kodi::QueueNotification(QUEUE_ERROR, "InputStream Adaptive", message);
++    }
+     delete decrypter;
+     decrypter = nullptr;
+   }
