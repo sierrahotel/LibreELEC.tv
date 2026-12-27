@@ -17,6 +17,11 @@ rejected it or prove that changing headers will fix it.
 The existing HTTP error path logged the status and returned before reading the
 body. No response-redaction code was hiding the provider explanation.
 
+Revision .17 adds an independent [sensitive local HTTP trace](license-http-trace.md).
+The safe diagnostics described below remain available and default off. The single
+4 KiB read applies when the detailed local trace is disabled; when both are
+enabled, the safe summary uses the already captured response prefix.
+
 ## Optional safe diagnostics
 
 In ISA settings, under **Debug logging**, enable **Log safe license failure

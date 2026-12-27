@@ -166,3 +166,7 @@ Revision 16 adds patch 909, bringing the stack to ten patches (900–909). It
 preserves .15 transport/concurrency and changes no provider selection, licence
 request headers/payloads, broker policy or thread counts. See
 [licence failure diagnostics and target checks](license-failures.md).
+
+Revision 17 adds patch 910 (eleven active patches, 900–910): a separate,
+explicitly enabled local licence HTTP trace. It does not alter request templates,
+profiles, retries, workers or the broker. See [capture, limits and sanitization](license-http-trace.md).

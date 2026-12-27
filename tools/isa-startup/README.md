@@ -168,3 +168,13 @@ client continues playback. Record CPU usage on the Intel broker and Pi 3B+
 Return to revision 6 if the target tests reveal a regression. Continue with
 remaining initialization reuse or bounded parallel fetching only after this
 stage has been assessed on the clients.
+
+## Licence diagnostics and local trace (.17)
+
+See [the local trace guide](../../docs/isa/license-http-trace.md) for scope and
+provider checks. Run `run-license-failure.py` with `--source` pointing to patched
+ISA and `--rapidjson-include` pointing to RapidJSON headers. Add `--sanitize`
+for ASan/UBSan (`ASAN_OPTIONS=detect_leaks=0` where leak checking is unavailable).
+The runner includes the production private trace writer and extracts the actual
+error-reader, safe reporter, constructor, HTTP-failure and factory bodies.
+It checks real temporary files; no licence server or real CDM is involved.

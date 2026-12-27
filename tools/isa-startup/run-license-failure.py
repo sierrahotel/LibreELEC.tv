@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 def block(text, signature):
@@ -25,11 +26,14 @@ p.add_argument('--sanitize', action='store_true')
 p.add_argument('--compare-ref', help='Demonstrate rejection of the original initial-HTTP-failure path')
 a = p.parse_args()
 source = a.source.resolve()
+settings = ET.parse(source/'inputstream.adaptive/resources/settings.xml.in')
+assert settings.find(".//setting[@id='debug.license.trace']/default").text == 'false', 'Sensitive trace must default off'
 decrypter = (source/'src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp').read_text()
 factory = (source/'src/decrypters/widevine/WVDecrypter.cpp').read_text()
 fixture = Path(__file__).with_name('test-license-failure.cpp').read_text()
 parts = {
     '// PRODUCTION_REPORT': block(decrypter, 'void ReportLicenseHttpFailure('),
+    '// PRODUCTION_CAPTURE': block(decrypter, 'void CaptureLicenseHttpFailure('),
     '// PRODUCTION_CONSTRUCTOR': block(decrypter, 'CWVCencSingleSampleDecrypter::CWVCencSingleSampleDecrypter('),
     '// PRODUCTION_HTTP_FAILURE': block(decrypter, 'if (statusCode == -1 || statusCode >= 400)'),
     '// PRODUCTION_FACTORY': block(factory, 'Adaptive_CencSingleSampleDecrypter* CWVDecrypter::CreateSingleSampleDecrypter('),
