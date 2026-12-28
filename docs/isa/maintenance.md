@@ -170,3 +170,8 @@ request headers/payloads, broker policy or thread counts. See
 Revision 17 adds patch 910 (eleven active patches, 900–910): a separate,
 explicitly enabled local licence HTTP trace. It does not alter request templates,
 profiles, retries, workers or the broker. See [capture, limits and sanitization](license-http-trace.md).
+
+Revision 18 adds patch 911 (twelve active patches, 900–911). It reports persistent
+output-restricted/internal-error keys during actual CDM video decoding, with a
+two-second recovery grace and one notification per decrypter. See
+[CDM error notification scope and target checks](cdm-key-failures.md).

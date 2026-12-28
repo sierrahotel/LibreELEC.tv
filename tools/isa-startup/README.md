@@ -178,3 +178,11 @@ for ASan/UBSan (`ASAN_OPTIONS=detect_leaks=0` where leak checking is unavailable
 The runner includes the production private trace writer and extracts the actual
 error-reader, safe reporter, constructor, HTTP-failure and factory bodies.
 It checks real temporary files; no licence server or real CDM is involved.
+
+## Persistent CDM video-key errors (.18)
+
+`run-key-failure.py --source /path/to/patched/isa` exercises production key
+tracking, callback and complete video-decode bodies, with controlled CDM output
+and time. Add `--sanitize` for ASan/UBSan or `--compare-ref <.17-source-ref>`
+for the original-code regression control. See
+[scope and target checks](../../docs/isa/cdm-key-failures.md).

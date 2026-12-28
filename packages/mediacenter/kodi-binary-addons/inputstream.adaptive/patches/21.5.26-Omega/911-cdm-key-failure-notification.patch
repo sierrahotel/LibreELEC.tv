@@ -1,0 +1,167 @@
+diff --git a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
+index 9e0c572..0673fad 100644
+--- a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
++++ b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
+@@ -368,3 +368,11 @@ msgstr ""
+ msgctxt "#30246"
+ msgid "Explicit opt-in: save prepared license requests, named response headers and response bodies in private license-trace folders under ISA addon data (POSIX only). May include credentials, cookies and license data. Bodies are limited to 1 MiB each. Does not log raw data in kodi.log. Disable after use and sanitize files before sharing."
+ msgstr ""
++
++msgctxt "#30247"
++msgid "Playback failed: the DRM license restricts the required key on this device or output."
++msgstr ""
++
++msgctxt "#30248"
++msgid "Playback failed: the DRM module reported an internal error for the required key."
++msgstr ""
+diff --git a/src/decrypters/widevine/KeyFailure.h b/src/decrypters/widevine/KeyFailure.h
+new file mode 100644
+index 0000000..37e88c7
+--- /dev/null
++++ b/src/decrypters/widevine/KeyFailure.h
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "cdm/media/cdm/api/content_decryption_module.h"
++#include <chrono>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <vector>
++
++namespace DRM
++{
++// This observes CDM policy results; it never modifies them. Missing/pending keys
++// are not terminal. Start the grace period on actual playback failure, not a
++// capability probe or asynchronous callback. Synchronize callbacks with decoding.
++class KeyFailure
++{
++public:
++  using Clock = std::chrono::steady_clock;
++  using Key = std::vector<uint8_t>;
++  enum class Reason { None, OutputRestricted, InternalError };
++  struct Result { bool terminal; bool notify; Reason reason; };
++  static constexpr auto GRACE = std::chrono::seconds(2);
++
++  void Update(const Key& key, cdm::KeyStatus status)
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    auto& state = m_keys[key];
++    state.status = status;
++    if (status != cdm::kOutputRestricted && status != cdm::kInternalError)
++      state.since.reset();
++  }
++  void Progress(const Key& key)
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    const auto it = m_keys.find(key);
++    if (it != m_keys.end()) it->second.since.reset();
++  }
++  bool Failed()
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    return m_failure != Reason::None;
++  }
++  Result Observe(const Key& key, cdm::Status result, Clock::time_point now)
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    if (m_failure != Reason::None) return {true, false, m_failure};
++    const auto it = m_keys.find(key);
++    if (key.empty() || it == m_keys.end() ||
++        (result != cdm::kNoKey && result != cdm::kDecryptError))
++      return {false, false, Reason::None};
++    auto& state = it->second;
++    if (state.status != cdm::kOutputRestricted && state.status != cdm::kInternalError)
++      return {false, false, Reason::None};
++    if (!state.since) state.since = now;
++    if (now - *state.since < GRACE) return {false, false, Reason::None};
++    m_failure = state.status == cdm::kOutputRestricted ? Reason::OutputRestricted : Reason::InternalError;
++    return {true, true, m_failure};
++  }
++private:
++  struct State { cdm::KeyStatus status{cdm::kStatusPending}; std::optional<Clock::time_point> since; };
++  std::mutex m_mutex;
++  std::map<Key, State> m_keys;
++  Reason m_failure{Reason::None};
++};
++} // namespace DRM
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+index 570f9d9..499d71e 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+@@ -10,6 +10,7 @@
+ #include "LicenseFailure.h"
+ #include "LicenseTrace.h"
+ #include <kodi/Network.h>
++#include <kodi/General.h>
+ 
+ #include "CompSettings.h"
+ #include "CompKodiProps.h"
+@@ -751,6 +752,7 @@ void CWVCencSingleSampleDecrypter::AddSessionKey(const uint8_t* data,
+   if ((res = std::find(m_keys.begin(), m_keys.end(), key)) == m_keys.end())
+     res = m_keys.insert(res, key);
+   res->status = static_cast<cdm::KeyStatus>(status);
++  m_keyFailure.Update(key.m_keyId, res->status);
+ }
+ 
+ bool CWVCencSingleSampleDecrypter::HasKeyId(const std::vector<uint8_t>& keyid)
+@@ -1170,6 +1172,9 @@ bool CWVCencSingleSampleDecrypter::OpenVideoDecoder(const VIDEOCODEC_INITDATA* i
+ VIDEOCODEC_RETVAL CWVCencSingleSampleDecrypter::DecryptAndDecodeVideo(
+     kodi::addon::CInstanceVideoCodec* codecInstance, const DEMUX_PACKET* sample)
+ {
++  // A latched, reported policy failure cannot become a successful decode.
++  if (m_keyFailure.Failed()) return VC_ERROR;
++
+   // if we have an picture waiting, or not yet get the dest buffer, do nothing
+   if (m_videoFrames.size() == 4)
+     return VC_ERROR;
+@@ -1196,6 +1201,28 @@ VIDEOCODEC_RETVAL CWVCencSingleSampleDecrypter::DecryptAndDecodeVideo(
+   cdm::Status status =
+       m_wvCdmAdapter.DecryptAndDecodeFrame(inputBuffer, &videoFrame, codecInstance);
+ 
++  // Only actual encrypted video samples count, never probes or drain packets.
++  if (inputBuffer.data && inputBuffer.key_id && inputBuffer.key_id_size)
++  {
++    const DRM::KeyFailure::Key key(inputBuffer.key_id,
++                                  inputBuffer.key_id + inputBuffer.key_id_size);
++    if (status == cdm::kSuccess || status == cdm::kNeedMoreData)
++      m_keyFailure.Progress(key);
++    const auto failure = m_keyFailure.Observe(key, status, DRM::KeyFailure::Clock::now());
++    if (failure.terminal)
++    {
++      if (failure.notify)
++      {
++        const int label = failure.reason == DRM::KeyFailure::Reason::OutputRestricted ? 30247 : 30248;
++        kodi::QueueNotification(QUEUE_ERROR, "InputStream Adaptive",
++                                kodi::addon::GetLocalizedString(label));
++        LOG::Log(LOGERROR, "Playback failed: CDM key remains unusable after grace period (%s)",
++                 label == 30247 ? "output restricted" : "internal error");
++      }
++      return VC_ERROR;
++    }
++  }
++
+   if (status == cdm::Status::kSuccess)
+   {
+     std::list<media::CdmVideoFrame>::iterator f(m_videoFrames.begin());
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
+index acf3940..f20aa61 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "../IDecrypter.h"
++#include "KeyFailure.h"
+ #include "cdm/media/cdm/api/content_decryption_module.h"
+ #include "common/AdaptiveCencSampleDecrypter.h"
+ 
+@@ -95,6 +96,7 @@ private:
+   CWVCdmAdapter& m_wvCdmAdapter;
+   std::string m_strSession;
+   int m_licenseHttpFailureStatus{0};
++  DRM::KeyFailure m_keyFailure;
+   std::vector<uint8_t> m_pssh;
+   AP4_DataBuffer m_challenge;
+   std::vector<uint8_t> m_defaultKeyId;
