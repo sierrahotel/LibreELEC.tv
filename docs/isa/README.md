@@ -2,7 +2,7 @@
 
 This guide documents upstream ISA **21.5.26-Omega** at commit
 `23408503aa0330e5b731977f451bbacf32992e4f`, with this project's LibreELEC
-broker patches and the project startup fixes for package **21.5.26.18**. It describes
+broker patches and the project startup fixes for package **21.5.26.19**. It describes
 the inspected code, not every ISA release. The startup fix has native regression
 coverage; target playback validation is still pending.
 
@@ -25,6 +25,7 @@ paths. ISA does not provide the provider login or channel catalogue itself.
 | [Retired byte-cache trial](initialization-reuse.md) | Why revisions 9–10 were removed |
 | [Live-start anchor](live-start-anchor.md) | Shared initial DASH track selection and rounding regression coverage |
 | [Maintenance](maintenance.md) | Source map, patch ownership, building, tests and diagnosis |
+| [Startup failure handoff](startup-failure-handoff.md) | Opt-in caller correlation, deferred notification and bounded addon recovery |
 | [CDM key failures](cdm-key-failures.md) | Persistent HTTP-200/unusable-video-key notification, grace period and recovery |
 | [Local licence HTTP trace](license-http-trace.md) | Separate sensitive opt-in request/response files, limitations, sanitization and target checks |
 | [Licence failures](license-failures.md) | Safe opt-in HTTP rejection diagnostics, initial failure propagation and target validation |

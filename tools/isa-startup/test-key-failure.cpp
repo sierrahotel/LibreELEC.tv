@@ -14,6 +14,7 @@ int checks = 0, notifications = 0, label = 0;
 void Check(bool b, const char* name=nullptr) { ++checks; if (!b) throw std::runtime_error(name ? name : "check " + std::to_string(checks)); }
 constexpr int LOGERROR=1, LOGDEBUG=2, QUEUE_ERROR=1;
 namespace LOG { template<class... T> void Log(int, const char*, T...) {} template<class... T> void LogF(int, const char*, T...) {} }
+namespace DRM::STARTUP_FAILURE { inline bool enabled=false; inline bool Report(const char*, int = 0) { return enabled; } }
 namespace kodi {
 namespace addon { class CInstanceVideoCodec {}; std::string GetLocalizedString(int n) { label=n; return "localized error"; } }
 void QueueNotification(int, const char*, const std::string&) { ++notifications; }
@@ -114,6 +115,13 @@ int main() {
   std::thread callback([&]{for(int i=0;i<10000;++i)concurrent.Update(a,cdm::kStatusPending);});
   for(int i=0;i<10000;++i) concurrent.Observe(a,cdm::kNoKey,zero);
   callback.join();Check(!concurrent.Failed());
+  DRM::STARTUP_FAILURE::enabled=true;
+  CWVCencSingleSampleDecrypter recovery;testNow=zero;
+  recovery.AddSessionKey(a.data(),a.size(),cdm::kOutputRestricted);
+  int beforeRecovery=notifications;recovery.DecryptAndDecodeVideo(nullptr,&p);
+  testNow+=KeyFailure::GRACE;
+  Check(recovery.DecryptAndDecodeVideo(nullptr,&p)==VC_ERROR && notifications==beforeRecovery);
+  DRM::STARTUP_FAILURE::enabled=false;
   std::cout<<checks<<" CDM key failure checks passed\n";
  } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }
 }

@@ -67,6 +67,7 @@ struct CSrvBroker { static Settings GetSettings() { return {}; } static Props Ge
 // PRODUCTION_REPORT
 // PRODUCTION_CAPTURE
 
+namespace DRM::STARTUP_FAILURE { inline bool enabled=false; inline bool Report(const char*, int = 0) { return enabled; } }
 namespace kodi {
 namespace addon { std::string GetLocalizedString(int) { return "DRM licence rejected (HTTP {status})"; } }
 void QueueNotification(int, const std::string&, const std::string& text) { ++notifications; message = text; }
@@ -309,6 +310,11 @@ int main() {
             log.find("secret-url") == std::string::npos &&
             log.find("secret-exception") == std::string::npos, "no_raw_trace_in_log");
 
+    DRM::STARTUP_FAILURE::enabled=true;httpStatus=403;
+    int recoveryNotifications=notifications;
+    auto* rejectedRecovery=factory.CreateSingleSampleDecrypter(pssh,"",kid,"",false,CryptoMode::AES_CTR);
+    Check(!rejectedRecovery && notifications==recoveryNotifications, "opt_in_recovery_defers_http_notification");
+    DRM::STARTUP_FAILURE::enabled=false;
     std::cout << cases << " license diagnostic/initialisation checks passed\n";
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

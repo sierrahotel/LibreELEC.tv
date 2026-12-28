@@ -186,3 +186,8 @@ tracking, callback and complete video-decode bodies, with controlled CDM output
 and time. Add `--sanitize` for ASan/UBSan or `--compare-ref <.17-source-ref>`
 for the original-code regression control. See
 [scope and target checks](../../docs/isa/cdm-key-failures.md).
+
+Revision 19: `run-startup-signal.py --source /path/to/isa [--sanitize]` checks
+the production status writer against controlled Kodi adapters and real files.
+The existing key/factory runners now check default notifications and opt-in
+notification deferral as well. See the startup failure handoff guide.

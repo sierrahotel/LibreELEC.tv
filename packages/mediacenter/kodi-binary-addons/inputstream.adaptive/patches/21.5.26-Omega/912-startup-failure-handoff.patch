@@ -1,0 +1,127 @@
+diff --git a/src/CompKodiProps.cpp b/src/CompKodiProps.cpp
+index a34ecbd..843c772 100644
+--- a/src/CompKodiProps.cpp
++++ b/src/CompKodiProps.cpp
+@@ -323,6 +323,13 @@ void ADP::KODI_PROPS::CCompKodiProps::ParseConfig(const std::string& data)
+     {
+       m_config.curlSSLVerifyPeer = jDictVal.GetBool();
+     }
++    else if (configName == "startup_failure_token" && jDictVal.IsString())
++    {
++      const std::string token(jDictVal.GetString(), jDictVal.GetStringLength());
++      // Fixed basename component only; never accept a caller-selected path.
++      if (token.size() == 32 && token.find_first_not_of("0123456789abcdef") == std::string::npos)
++        m_config.startupFailureToken = token;
++    }
+     else if (configName == "internal_cookies" && jDictVal.IsBool())
+     {
+       m_config.internalCookies = jDictVal.GetBool();
+diff --git a/src/CompKodiProps.h b/src/CompKodiProps.h
+index 52ff4ca..147da69 100644
+--- a/src/CompKodiProps.h
++++ b/src/CompKodiProps.h
+@@ -51,6 +51,8 @@ struct Config
+   bool curlSSLVerifyPeer{true};
+   // Determines if cookies are internally handled by InputStream Adaptive add-on
+   bool internalCookies{false};
++  // Optional correlation token for a caller-owned startup failure listener.
++  std::string startupFailureToken;
+ };
+ 
+ struct ManifestConfig
+diff --git a/src/decrypters/widevine/StartupFailure.h b/src/decrypters/widevine/StartupFailure.h
+new file mode 100644
+index 0000000..675a00f
+--- /dev/null
++++ b/src/decrypters/widevine/StartupFailure.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "CompKodiProps.h"
++#include "SrvBroker.h"
++#include "utils/FileUtils.h"
++#include <kodi/Filesystem.h>
++#include <string>
++#include <mutex>
++
++namespace DRM::STARTUP_FAILURE
++{
++// Small provider-independent status channel, explicitly opted into by the
++// calling addon. No URL, key ID, challenge, licence or account data is written.
++// Listener presence is scoped to startup; once removed, normal UI applies again.
++inline bool Report(const char* reason, int httpStatus = 0)
++{
++  try
++  {
++    const std::string kind(reason);
++    if (kind != "license_http" && kind != "output_restricted" && kind != "internal_error") return false;
++    if (kind == "license_http" && (httpStatus < 400 || httpStatus >= 500)) return false;
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++    const auto& token = CSrvBroker::GetKodiProps().GetConfig().startupFailureToken;
++    if (token.size() != 32 || token.find_first_not_of("0123456789abcdef") != std::string::npos)
++      return false;
++    const auto path = UTILS::FILESYS::PathCombine(
++        kodi::vfs::TranslateSpecialProtocol(UTILS::FILESYS::GetAddonUserPath()),
++        "startup-failure-" + token);
++    if (!kodi::vfs::FileExists(path + ".ready", false)) return false;
++    const std::string data = std::string("{\"version\":1,\"reason\":\"") + reason +
++        "\",\"http_status\":" + std::to_string(httpStatus) + "}";
++    kodi::vfs::CFile file;
++    if (!file.OpenFileForWrite(path + ".tmp", true)) return false;
++    const auto written = file.Write(data.data(), data.size());
++    file.Close();
++    if (written < 0 || static_cast<size_t>(written) != data.size()) return false;
++    return kodi::vfs::RenameFile(path + ".tmp", path + ".json");
++  }
++  catch (...) { return false; }
++}
++} // namespace DRM::STARTUP_FAILURE
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+index 499d71e..4171c78 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+@@ -9,6 +9,7 @@
+ #include "WVCencSingleSampleDecrypter.h"
+ #include "LicenseFailure.h"
+ #include "LicenseTrace.h"
++#include "StartupFailure.h"
+ #include <kodi/Network.h>
+ #include <kodi/General.h>
+ 
+@@ -1214,8 +1215,9 @@ VIDEOCODEC_RETVAL CWVCencSingleSampleDecrypter::DecryptAndDecodeVideo(
+       if (failure.notify)
+       {
+         const int label = failure.reason == DRM::KeyFailure::Reason::OutputRestricted ? 30247 : 30248;
+-        kodi::QueueNotification(QUEUE_ERROR, "InputStream Adaptive",
+-                                kodi::addon::GetLocalizedString(label));
++        if (!DRM::STARTUP_FAILURE::Report(label == 30247 ? "output_restricted" : "internal_error"))
++          kodi::QueueNotification(QUEUE_ERROR, "InputStream Adaptive",
++                                  kodi::addon::GetLocalizedString(label));
+         LOG::Log(LOGERROR, "Playback failed: CDM key remains unusable after grace period (%s)",
+                  label == 30247 ? "output restricted" : "internal error");
+       }
+diff --git a/src/decrypters/widevine/WVDecrypter.cpp b/src/decrypters/widevine/WVDecrypter.cpp
+index 9f53c3b..5277b28 100644
+--- a/src/decrypters/widevine/WVDecrypter.cpp
++++ b/src/decrypters/widevine/WVDecrypter.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "WVDecrypter.h"
++#include "StartupFailure.h"
+ 
+ #include "decrypters/Helpers.h"
+ #include "WVCdmAdapter.h"
+@@ -72,7 +73,10 @@ Adaptive_CencSingleSampleDecrypter* CWVDecrypter::CreateSingleSampleDecrypter(
+       // each failed sample or from an asynchronous renewal callback.
+       std::string message = kodi::addon::GetLocalizedString(30244);
+       StringUtils::Replace(message, "{status}", std::to_string(status));
+-      kodi::QueueNotification(QUEUE_ERROR, "InputStream Adaptive", message);
++      // Let an active, explicitly opted-in caller try its own alternative.
++      // Failure to publish the status keeps the normal terminal notification.
++      if (!DRM::STARTUP_FAILURE::Report("license_http", status))
++        kodi::QueueNotification(QUEUE_ERROR, "InputStream Adaptive", message);
+     }
+     delete decrypter;
+     decrypter = nullptr;

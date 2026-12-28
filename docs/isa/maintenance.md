@@ -175,3 +175,8 @@ Revision 18 adds patch 911 (twelve active patches, 900–911). It reports persis
 output-restricted/internal-error keys during actual CDM video decoding, with a
 two-second recovery grace and one notification per decrypter. See
 [CDM error notification scope and target checks](cdm-key-failures.md).
+
+Revision 19 adds patch 912 (thirteen active patches, 900–912). A caller can opt
+into a correlated, startup-only failure status channel and defer ISA's own
+notification while it prepares recovery. No provider selection is added to ISA.
+See [startup failure handoff](startup-failure-handoff.md).
