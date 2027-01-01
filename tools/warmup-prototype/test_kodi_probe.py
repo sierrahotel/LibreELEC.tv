@@ -17,7 +17,7 @@ spec.loader.exec_module(probe)
 
 class ProbeTests(unittest.TestCase):
     def run_probe(self, *, token="private-token", advanced=True, broker=True, track=True,
-                  failure=False, manifest=None):
+                  failure=False, manifest=None, empty=False, fail_foreground=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             xml = root / "advancedsettings.xml"
@@ -35,6 +35,8 @@ class ProbeTests(unittest.TestCase):
                     self.read = False
                     if failure:
                         raise RuntimeError("foreign exception https://x/?token=private-token")
+                    if fail_foreground and not self.warm:
+                        raise RuntimeError("foreground open failed")
                     if track:
                         records.append(dict(event="attached" if self.warm else "promoted", connection="one"))
                 def readBytes(self, count):
@@ -43,6 +45,8 @@ class ProbeTests(unittest.TestCase):
                     if self.read:
                         return b""
                     self.read = True
+                    if empty:
+                        return b""
                     if track:
                         records.append(dict(event="completed", connection="one"))
                     return bytearray(b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"/>')
@@ -90,6 +94,21 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(report["result"], "FAIL")
         self.assertEqual(report["stopped_at"], "preparing")
         self.assertNotIn("private-token", json.dumps(report) + str(logs))
+
+    def test_empty_foreground_retains_broker_evidence_before_xml_parse(self):
+        report, calls, logs = self.run_probe(empty=True)
+        self.assertEqual(report["result"], "FAIL")
+        self.assertIn("zero bytes", report["error"])
+        self.assertIn("after_foreground", report)
+        self.assertEqual(report["evidence"]["new_prepared_connections"], 1)
+        self.assertEqual(report["evidence"]["verified_connections"], 0)
+        self.assertIn("promoted", [event["event"] for event in report["evidence"]["events"]])
+
+    def test_foreground_exception_still_captures_final_broker_state(self):
+        report, calls, logs = self.run_probe(fail_foreground=True)
+        self.assertEqual(report["result"], "FAIL")
+        self.assertIn("after_failure", report)
+        self.assertEqual(report["evidence"]["new_prepared_connections"], 1)
 
     def test_launcher_dispatches_into_kodi_and_waits_for_matching_report(self):
         with tempfile.TemporaryDirectory() as tmp:

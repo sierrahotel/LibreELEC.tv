@@ -177,6 +177,6 @@ events live in `/status`; do not rely on finding a separate diagnostic-log line
 for each state. Kodi logs probe stages with `[warmup-probe]`. This tests the
 transport handoff, not ISA/DRM playback or end-to-end channel startup.
 
-The five host logic tests use Kodi API doubles; actual target testing remains
+The seven host logic tests use Kodi API doubles; actual target testing remains
 necessary. Run `python3 -m unittest discover -s tools/warmup-prototype -p
 test_kodi_probe.py` to exercise those checks.

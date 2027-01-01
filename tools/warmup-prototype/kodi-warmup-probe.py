@@ -96,7 +96,7 @@ def run_kodi(config_file):
     import xbmcvfs
 
     config = json.loads(Path(config_file).read_text())
-    report = {"run_id": config["run_id"], "finished": False, "result": "RUNNING",
+    report = {"probe_version": 2, "run_id": config["run_id"], "finished": False, "result": "RUNNING",
               "route": config["route"], "proxy": config["proxy"], "delay_seconds": config["delay"],
               "kodi_version": xbmc.getInfoLabel("System.BuildVersion"),
               "scope": "Native Kodi VFS preparation/handoff only; no ISA decoder or DRM session."}
@@ -181,11 +181,15 @@ def run_kodi(config_file):
             gc.collect()
         report["foreground_seconds"] = round(time.monotonic() - started, 3)
         report["manifest_bytes"] = len(body)
-        if ET.fromstring(body).tag.rsplit("}", 1)[-1] != "MPD":
-            raise ProbeError("Foreground response is not a DASH MPD")
+        # Capture transport evidence BEFORE parsing: Kodi's Python File API can
+        # return an object even when native Open failed, followed by zero bytes.
         after = status("after_foreground")
         evidence = summarize(before, prepared, after)
         report["evidence"] = evidence
+        if not body:
+            raise ProbeError("Kodi VFS returned zero bytes; check after_foreground/evidence and Kodi's CurlFile errors")
+        if ET.fromstring(body).tag.rsplit("}", 1)[-1] != "MPD":
+            raise ProbeError("Foreground response is not a DASH MPD")
         if evidence["verified_connections"] == 1 and evidence["new_prepared_connections"] == 1:
             report["result"] = "PASS: broker observed attachment, promotion and completion on the same connection"
         else:
@@ -205,6 +209,9 @@ def run_kodi(config_file):
         else:
             report["error"] = "Probe stopped at the reported stage; inspect Kodi log for details"
     finally:
+        if "after_prepare" in report and "after_foreground" not in report:
+            final_state = status("after_failure")
+            report["evidence"] = summarize(report.get("before"), report.get("after_prepare"), final_state)
         report["finished"] = True
         stage("finished", stopped_at=report.get("stage"))
         xbmc.log("[warmup-probe] " + report["result"] + "; report: " + config["output"], xbmc.LOGINFO)
