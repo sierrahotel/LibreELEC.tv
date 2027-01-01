@@ -21,7 +21,7 @@ Use the normal clean/rebuild procedure for existing build trees. Install both
 the new Kodi binary/image and PVR addon zip on the RPi. No compiler is needed
 there. Keep the existing native warmup opt-in and ISA broker credentials.
 
-Automatic provider integration additionally requires Broker routing **0.2.0**
+Automatic provider integration additionally requires Broker routing **0.2.1**
 and the optional 7+/Channel 4 Python patches. Those are staged separately from
 LibreElec-dev, matching the existing Python-addon workflow. The full
 [installation, lifecycle and RPi acceptance guide](https://github.com/sierrahotel/LibreElec-dev/blob/feature/isa-warmup-integration/tools/live-warmup/README.md)
@@ -29,9 +29,15 @@ includes exact source hashes and a staging tool that leaves installed addons
 untouched. Provider updates can overwrite local Python patches.
 
 The addon master switch defaults off. Warmup availability is 60 seconds by
-default, adjustable from 5 to 85 seconds. It is separate from Kodi's ordinary
+default, adjustable from 5 to 120 seconds. It is separate from Kodi's ordinary
 30-second curl idle retention. Only supported live prediction entries are used;
 no background licence request, media-body download or ISA/CDM session starts.
+
+Metadata freshness remains capped at 60 seconds or earlier provider expiry,
+even with 120-second connection availability. Native cancellation now only
+looks up existing idle pairs; an absent target cannot grow the curl pool.
+Broker routing 0.2.1 also isolates prepared metadata per job, claims each job
+once, and cleans up idle warmth if result publication fails.
 
 Host checks compile the changed native source files and exercise real libcurl
 against the production broker with verified local TLS. The actual catalogue

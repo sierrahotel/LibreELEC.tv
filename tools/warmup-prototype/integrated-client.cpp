@@ -56,7 +56,9 @@ int main(int argc, char** argv)
   {
     auto* pool = curl_multi_init();
     auto* easy = curl_easy_init();
-    XFILE::CBrokerWarmup helper(argv[1], std::getenv("WARMUP_CONTROL_TOKEN"), argv[6]);
+    const char* seconds = std::getenv("WARMUP_PREPARE_SECONDS");
+    XFILE::CBrokerWarmup helper(argv[1], std::getenv("WARMUP_CONTROL_TOKEN"), argv[6],
+                               {}, seconds ? std::atoi(seconds) : 0);
     const std::string mode{argv[5]};
     Configure(easy, argv[3], argv[2], argv[4]);
     if (!helper.Prepare(easy, argv[3])) return 3;

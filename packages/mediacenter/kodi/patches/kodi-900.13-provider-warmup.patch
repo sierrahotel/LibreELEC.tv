@@ -66,7 +66,7 @@ index 911f4bd..81fd68f 100644
  };
  } // namespace XFILE
 diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
-index b8e403a..cddc471 100644
+index b8e403a..1f6be2c 100644
 --- a/xbmc/filesystem/CurlFile.cpp
 +++ b/xbmc/filesystem/CurlFile.cpp
 @@ -883,7 +883,7 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
@@ -100,19 +100,26 @@ index b8e403a..cddc471 100644
  
    std::string redactPath = CURL::GetRedacted(m_url);
    CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
-@@ -1115,9 +1121,23 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1115,9 +1121,30 @@ bool CCurlFile::Open(const CURL& url)
      g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
                                  url2.GetHostName().c_str(),
                                  &m_state->m_easyHandle,
 -                                &m_state->m_multiHandle, poolRoute);
 +                                &m_state->m_multiHandle, poolRoute, preparing,
-+                                advanced->m_brokerWarmup && !preparing, cancelling ? warmOwner : std::string{});
++                                advanced->m_brokerWarmup && !preparing, cancelling ? warmOwner : std::string{}, cancelling);
++
++  if (cancelling && !m_state->m_easyHandle)
++  {
++    m_state->m_warmup.reset();
++    return true;
++  }
  
    m_state->m_warmup = g_curlInterface.GetWarmup(m_state->m_easyHandle);
 +  if (cancelling)
 +  {
 +    // Busy/promoted pairs cannot be borrowed here; only cancel idle warmth.
-+    if (m_state->m_warmup && m_state->m_warmup->Warm())
++    if (m_state->m_warmup && m_state->m_warmup->Warm() &&
++        (warmOwner.empty() || m_state->m_warmup->OwnedBy(warmOwner)))
 +    {
 +      m_state->m_warmup->Abort(m_state->m_easyHandle);
 +      g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
@@ -125,7 +132,7 @@ index b8e403a..cddc471 100644
    if (preparing)
    {
      // Preparing a busy/previously prepared pair would create ambiguous tickets.
-@@ -1127,7 +1147,7 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1127,7 +1154,7 @@ bool CCurlFile::Open(const CURL& url)
        g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
        m_state->m_warmup.reset();
        g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
@@ -134,7 +141,7 @@ index b8e403a..cddc471 100644
      }
      ADDON::AddonPtr isa;
      std::string endpoint, credential;
-@@ -1135,7 +1155,16 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1135,7 +1162,16 @@ bool CCurlFile::Open(const CURL& url)
          !isa->GetSettingString("adaptivestream.broker.endpoint", endpoint) ||
          !isa->GetSettingString("adaptivestream.broker.token", credential) || endpoint.empty() || credential.empty())
        return false;
@@ -143,16 +150,16 @@ index b8e403a..cddc471 100644
 +    if (url.HasProtocolOption("broker-warmup-seconds"))
 +    {
 +      const auto value = url.GetProtocolOption("broker-warmup-seconds");
-+      if (value.empty() || value.size() > 2 || value.find_first_not_of("0123456789") != std::string::npos)
++      if (value.empty() || value.size() > 3 || value.find_first_not_of("0123456789") != std::string::npos)
 +        return false;
 +      lifetime = std::stoi(value);
-+      if (lifetime < 5 || lifetime > 85) return false;
++      if (lifetime < 5 || lifetime > 120) return false;
 +    }
 +    m_state->m_warmup = std::make_shared<CBrokerWarmup>(endpoint, credential, warmRoute, advanced->m_caTrustFile, lifetime, warmOwner);
      g_curlInterface.SetWarmup(m_state->m_easyHandle, m_state->m_warmup);
    }
  
-@@ -1168,7 +1197,7 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1168,7 +1204,7 @@ bool CCurlFile::Open(const CURL& url)
      g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
      m_state->m_warmup.reset();
      g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
@@ -162,7 +169,7 @@ index b8e403a..cddc471 100644
      SetRequestHeaders(m_state);
      m_state->m_sendRange = m_seekable;
 diff --git a/xbmc/filesystem/DllLibCurl.cpp b/xbmc/filesystem/DllLibCurl.cpp
-index 752eff7..afdcc5a 100644
+index 752eff7..a0f75d9 100644
 --- a/xbmc/filesystem/DllLibCurl.cpp
 +++ b/xbmc/filesystem/DllLibCurl.cpp
 @@ -152,7 +152,8 @@ void DllLibCurlGlobal::CheckIdle()
@@ -175,13 +182,14 @@ index 752eff7..afdcc5a 100644
      {
        CLog::Log(LOGDEBUG, "{} - Closing session to {}://{} (easy={}, multi={})", __FUNCTION__,
                  it->m_protocol, it->m_hostname, fmt::ptr(it->m_easy), fmt::ptr(it->m_multi));
-@@ -174,38 +175,46 @@ void DllLibCurlGlobal::CheckIdle()
+@@ -174,42 +175,59 @@ void DllLibCurlGlobal::CheckIdle()
  void DllLibCurlGlobal::easy_acquire(const char* protocol,
                                      const char* hostname,
                                      CURL_HANDLE** easy_handle,
 -                                    CURLM** multi_handle, const std::string& route)
 +                                    CURLM** multi_handle, const std::string& route,
-+                                    bool fresh, bool preferWarm, const std::string& warmOwner)
++                                    bool fresh, bool preferWarm, const std::string& warmOwner,
++                                    bool onlyExisting)
  {
    assert(easy_handle != NULL);
  
@@ -200,8 +208,8 @@ index 752eff7..afdcc5a 100644
        {
 -        it.m_busy = true;
 -        if (easy_handle)
-+        if (!warmOwner.empty() && (!it.m_warmup || !it.m_warmup->Warm() ||
-+            !it.m_warmup->OwnedBy(warmOwner))) continue;
++        if ((onlyExisting || !warmOwner.empty()) && (!it.m_warmup || !it.m_warmup->Warm() ||
++            (!warmOwner.empty() && !it.m_warmup->OwnedBy(warmOwner)))) continue;
 +        if (preferWarm && pass == 0 &&
 +            (!it.m_warmup || !it.m_warmup->Warm() || it.m_warmup->Expired())) continue;
 +        /* allow reuse of requester is trying to connect to same host */
@@ -241,17 +249,30 @@ index 752eff7..afdcc5a 100644
        }
      }
    }
+ 
++  // Cleanup is a lookup, never a reason to grow the shared session pool.
++  if (onlyExisting)
++  {
++    *easy_handle = nullptr;
++    if (multi_handle) *multi_handle = nullptr;
++    return;
++  }
++
+   SSession session = {};
+   session.m_busy = true;
+   session.m_protocol = protocol;
 diff --git a/xbmc/filesystem/DllLibCurl.h b/xbmc/filesystem/DllLibCurl.h
-index 4681d93..59149b2 100644
+index 4681d93..38bc074 100644
 --- a/xbmc/filesystem/DllLibCurl.h
 +++ b/xbmc/filesystem/DllLibCurl.h
-@@ -75,7 +75,8 @@ public:
+@@ -75,7 +75,9 @@ public:
    void easy_acquire(const char* protocol,
                      const char* hostname,
                      CURL_HANDLE** easy_handle,
 -                    CURLM** multi_handle, const std::string& route = {});
 +                    CURLM** multi_handle, const std::string& route = {},
-+                    bool fresh = false, bool preferWarm = false, const std::string& warmOwner = {});
++                    bool fresh = false, bool preferWarm = false, const std::string& warmOwner = {},
++                    bool onlyExisting = false);
    std::shared_ptr<XFILE::CBrokerWarmup> GetWarmup(CURL_HANDLE* easy);
    void SetWarmup(CURL_HANDLE* easy, std::shared_ptr<XFILE::CBrokerWarmup> warmup);
    void Discard(CURL_HANDLE** easy, CURLM** multi);

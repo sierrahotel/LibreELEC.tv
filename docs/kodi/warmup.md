@@ -192,4 +192,4 @@ parsing. No Kodi or broker rebuild is needed for this probe-only update.
 The `feature/isa-warmup-integration` branch adds Kodi patch 900.13 and IPTV
 Simple revision 4. See [matched components and build](live-warmup.md).
 Prepared lifetime is now selected by Broker routing (60 seconds by default,
-5–85 seconds) independently of ordinary curlidletimeout.
+5–120 seconds) independently of ordinary curlidletimeout.
