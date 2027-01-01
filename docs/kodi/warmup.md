@@ -180,3 +180,9 @@ transport handoff, not ISA/DRM playback or end-to-end channel startup.
 The seven host logic tests use Kodi API doubles; actual target testing remains
 necessary. Run `python3 -m unittest discover -s tools/warmup-prototype -p
 test_kodi_probe.py` to exercise those checks.
+
+Probe version 3 uses native `xbmcvfs.copy` for the foreground transfer. Kodi
+21.3 Python `readBytes()` clamps reads to the reported size; compressed/chunked
+responses can therefore appear empty even after a completed native transfer.
+The manifest is copied to a private temporary directory and removed after
+parsing. No Kodi or broker rebuild is needed for this probe-only update.

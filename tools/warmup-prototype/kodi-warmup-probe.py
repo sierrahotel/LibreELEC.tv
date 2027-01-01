@@ -96,7 +96,7 @@ def run_kodi(config_file):
     import xbmcvfs
 
     config = json.loads(Path(config_file).read_text())
-    report = {"probe_version": 2, "run_id": config["run_id"], "finished": False, "result": "RUNNING",
+    report = {"probe_version": 3, "run_id": config["run_id"], "finished": False, "result": "RUNNING",
               "route": config["route"], "proxy": config["proxy"], "delay_seconds": config["delay"],
               "kodi_version": xbmc.getInfoLabel("System.BuildVersion"),
               "scope": "Native Kodi VFS preparation/handoff only; no ISA decoder or DRM session."}
@@ -165,24 +165,23 @@ def run_kodi(config_file):
             raise ProbeError("Kodi is shutting down")
         stage("foreground_read")
         started = time.monotonic()
-        handle = xbmcvfs.File(normal_url)
-        try:
-            body = bytearray()
-            while True:
-                data = handle.readBytes(65536)
-                if not data:
-                    break
-                body.extend(data)
-                if len(body) > 1024 * 1024:
-                    raise ProbeError("Manifest exceeds probe's 1 MiB limit")
-        finally:
-            handle.close()
-            del handle
-            gc.collect()
+        # Kodi 21.3's Python File.readBytes() clamps reads to GetLength().
+        # CCurlFile reports 0 for compressed/chunked responses even with data
+        # buffered. Native CFile::Copy instead reads until EOF, including when
+        # length is unknown. It uses the same CCurlFile/pool/route for the GET.
+        report["foreground_method"] = "native_vfs_copy"
+        with tempfile.TemporaryDirectory(prefix="warmup-body-", dir=str(Path(config["output"]).parent)) as tmp:
+            destination = Path(tmp) / "manifest.mpd"
+            copied = xbmcvfs.copy(normal_url, str(destination))
+            report["native_copy_success"] = bool(copied)
+            if not copied:
+                raise ProbeError("Kodi native VFS copy failed; check after_failure/evidence and Kodi's CurlFile errors")
+            if destination.stat().st_size > 1024 * 1024:
+                raise ProbeError("Downloaded manifest exceeds probe's 1 MiB parsing limit")
+            body = destination.read_bytes()
         report["foreground_seconds"] = round(time.monotonic() - started, 3)
         report["manifest_bytes"] = len(body)
-        # Capture transport evidence BEFORE parsing: Kodi's Python File API can
-        # return an object even when native Open failed, followed by zero bytes.
+        # Capture transport evidence BEFORE parsing, including empty responses.
         after = status("after_foreground")
         evidence = summarize(before, prepared, after)
         report["evidence"] = evidence

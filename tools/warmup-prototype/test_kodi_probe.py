@@ -40,16 +40,7 @@ class ProbeTests(unittest.TestCase):
                     if track:
                         records.append(dict(event="attached" if self.warm else "promoted", connection="one"))
                 def readBytes(self, count):
-                    if self.warm:
-                        raise AssertionError("Must not read a prepared HEAD as media")
-                    if self.read:
-                        return b""
-                    self.read = True
-                    if empty:
-                        return b""
-                    if track:
-                        records.append(dict(event="completed", connection="one"))
-                    return bytearray(b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"/>')
+                    raise AssertionError("Do not use Python readBytes: it clamps unknown length to zero")
                 def close(self):
                     pass
             kodi = types.SimpleNamespace(LOGINFO=1, log=lambda text, level: logs.append(text),
@@ -57,7 +48,13 @@ class ProbeTests(unittest.TestCase):
                                              waitForAbort=lambda seconds: False))
             addon = types.SimpleNamespace(getAddonInfo=lambda key: "21.5.26.19", getSettingString=lambda key:
                 token if key.endswith("token") else "http://jacinda.lan:8099")
-            vfs = types.SimpleNamespace(File=File, translatePath=lambda path: str(xml))
+            def native_copy(url, destination):
+                File(url)  # The native copy still opens through the VFS.
+                if track and not empty:
+                    records.append(dict(event="completed", connection="one"))
+                Path(destination).write_bytes(b"" if empty else b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"/>')
+                return True
+            vfs = types.SimpleNamespace(File=File, copy=native_copy, translatePath=lambda path: str(xml))
             def snapshot(endpoint):
                 return dict(warmup=dict(events=copy.deepcopy(records)) if broker else dict(enabled=False),
                             regional_enabled=True)
@@ -69,6 +66,9 @@ class ProbeTests(unittest.TestCase):
     def test_observed_handoff_is_pass_and_trailing_space_is_removed(self):
         report, calls, logs = self.run_probe(manifest=probe.MANIFEST + " ")
         self.assertTrue(report["result"].startswith("PASS:"))
+        self.assertEqual(report["foreground_method"], "native_vfs_copy")
+        self.assertTrue(report["native_copy_success"])
+        self.assertGreater(report["manifest_bytes"], 0)
         self.assertTrue(report["trimmed_manifest_whitespace"])
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(url.split("|", 1)[0] == probe.MANIFEST for url in calls))
