@@ -152,3 +152,31 @@ disabled unless explicitly enabled in the broker and Kodi advanced settings.
 The host harness needs the paired broker checkout for its test server, not
 LibreElec-dev. Building Kodi and its binary addons does not require either
 companion repository.
+
+## RPi probe without a C++ compiler
+
+Copy [kodi-warmup-probe.py](../../tools/warmup-prototype/kodi-warmup-probe.py)
+to `/storage/` on the RPi. Run from its SSH shell:
+
+```sh
+python3 /storage/kodi-warmup-probe.py --host jacinda.lan --route regional
+```
+
+The launcher invokes Kodi through `kodi-send`; the VFS test runs inside Kodi.
+Kodi must be running with its event server enabled. No compiler or pip packages
+are required on the target. Restart Kodi before one fresh test, with other
+clients idle. The probe uses the public dash.js test manifest, checks the
+advanced setting and ISA endpoint/token, prepares the native connection, waits
+ten seconds, then fully reads the same manifest through the same route. Use
+`--route direct` for listener 8100. Neither credentials nor settings are changed.
+
+Read `/storage/warmup-probe-report.json` afterward. PASS requires correlated
+`attached`, `promoted` and `completed` broker status events for one connection.
+A successful foreground read without this evidence is UNVERIFIED. Lifecycle
+events live in `/status`; do not rely on finding a separate diagnostic-log line
+for each state. Kodi logs probe stages with `[warmup-probe]`. This tests the
+transport handoff, not ISA/DRM playback or end-to-end channel startup.
+
+The five host logic tests use Kodi API doubles; actual target testing remains
+necessary. Run `python3 -m unittest discover -s tools/warmup-prototype -p
+test_kodi_probe.py` to exercise those checks.
