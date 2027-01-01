@@ -1,0 +1,111 @@
+{
+  "development_commit": "8d3c42480c5c5fa2592f2c4344135c017ef32d2c",
+  "libreelec_base": "2e3478f8b7541c956cd42cb142145653976f4735",
+  "files": [
+    {
+      "source": "Omega/inputstream.adaptive/package.mk",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/package.mk",
+      "git_blob_sha": "ef6791f690912f42963ba20122b1b4d0741b29c9"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/900-broker-budget.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/900-broker-budget.patch",
+      "git_blob_sha": "ed7d5c58c1c4216c665f082d283ba0a9f58398d9"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/901-global-admission.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/901-global-admission.patch",
+      "git_blob_sha": "98d9e3a4ba5fcd6e5219917f320874b2d1281f20"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/902-broker-routing.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/902-broker-routing.patch",
+      "git_blob_sha": "6dba846a26f1e87dddae22308b89de39cef125e4"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/903-startup-initialization.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/903-startup-initialization.patch",
+      "git_blob_sha": "66139027865cc9209f19f0bab354704dcb46eaa6"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/904-isa-documentation.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/904-isa-documentation.patch",
+      "git_blob_sha": "306afafc905b48c46c705ca357478a21d9a6d7af"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/905-dash-live-start-anchor.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/905-dash-live-start-anchor.patch",
+      "git_blob_sha": "451870c48b12c28f32af97789ef2cb150e8fc222"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/906-dash-startup-downloads.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/906-dash-startup-downloads.patch",
+      "git_blob_sha": "66e877ad3d7942d0f4fda81f23bd468e1f36031e"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/907-first-media-priming.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/907-first-media-priming.patch",
+      "git_blob_sha": "9beb901500a5c764cc4034040b6a3d29d3fd45ce"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/908-dash-manifest-lock.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/908-dash-manifest-lock.patch",
+      "git_blob_sha": "5cde795c5c1f8254654fe7cf2298b8d16dfd812a"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/909-license-failure-reporting.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/909-license-failure-reporting.patch",
+      "git_blob_sha": "7553363bdaefde269071e6d04414e02656c642a2"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/910-local-license-http-trace.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/910-local-license-http-trace.patch",
+      "git_blob_sha": "71d1cdfdd92bfa6475da9e46b0528190af0362cd"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/911-cdm-key-failure-notification.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/911-cdm-key-failure-notification.patch",
+      "git_blob_sha": "c5db847a3d89d54e486a2b88087398c0271b6578"
+    },
+    {
+      "source": "Omega/inputstream.adaptive/patches/21.5.26-Omega/912-startup-failure-handoff.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/inputstream.adaptive/patches/21.5.26-Omega/912-startup-failure-handoff.patch",
+      "git_blob_sha": "3ac2caed11ea45a91088139bc0f8eec021faa7e9"
+    },
+    {
+      "source": "Omega/kodi/patches/kodi-100.60-pvr-channel-navigation.patch",
+      "path": "packages/mediacenter/kodi/patches/kodi-100.60-pvr-channel-navigation.patch",
+      "git_blob_sha": "9c5433e2c35a49dc49f56851d264cd0d4587ece8"
+    },
+    {
+      "source": "Omega/kodi/patches/kodi-900.10-broker-routing.patch",
+      "path": "packages/mediacenter/kodi/patches/kodi-900.10-broker-routing.patch",
+      "git_blob_sha": "eb8b5c2c9c1c61b07fe8f0141cc5ae2f38a27c4e"
+    },
+    {
+      "source": "Omega/kodi/patches/kodi-900.12-broker-warmup.patch",
+      "path": "packages/mediacenter/kodi/patches/kodi-900.12-broker-warmup.patch",
+      "git_blob_sha": "cf46852a89083816acc42a61654aa3d1f67840cb"
+    },
+    {
+      "source": "Omega/kodi/patches/kodi-9999-pvr-live-edge-1x.patch",
+      "path": "packages/mediacenter/kodi/patches/kodi-9999-pvr-live-edge-1x.patch",
+      "git_blob_sha": "b30a2f41a50a48ace5813c135dc5eb9dc9466a28"
+    },
+    {
+      "source": "Omega/pvr.hts/patches/pvr.hts-100.60-kodi-navigation.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/pvr.hts/patches/pvr.hts-100.60-kodi-navigation.patch",
+      "git_blob_sha": "a24ce6829a538d037f26934b1d5e965f9d8c1597"
+    },
+    {
+      "source": "Omega/pvr.hts/patches/pvr.hts-999-live-edge-retry.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/pvr.hts/patches/pvr.hts-999-live-edge-retry.patch",
+      "git_blob_sha": "baf6e53850f71db4280fdebd5d942cb85b7dc5ee"
+    },
+    {
+      "source": "Omega/rapidjson/patches/rapidjson-0002-remove-invalid-stringref-assignment.patch",
+      "path": "packages/devel/rapidjson/patches/rapidjson-0002-remove-invalid-stringref-assignment.patch",
+      "git_blob_sha": "b3be41908744b0111feecf7f293b8ebc4f7aaf92"
+    }
+  ]
+}

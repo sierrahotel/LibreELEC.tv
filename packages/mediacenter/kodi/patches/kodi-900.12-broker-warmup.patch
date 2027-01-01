@@ -1,0 +1,614 @@
+diff --git a/xbmc/filesystem/BrokerWarmup.cpp b/xbmc/filesystem/BrokerWarmup.cpp
+new file mode 100644
+index 0000000..7de5bbc
+--- /dev/null
++++ b/xbmc/filesystem/BrokerWarmup.cpp
+@@ -0,0 +1,189 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "BrokerWarmup.h"
++
++#define CURL CURL_HANDLE
++#include <curl/curl.h>
++#undef CURL
++
++#include <algorithm>
++#include <random>
++#include <utility>
++
++namespace
++{
++size_t Collect(char* data, size_t size, size_t count, void* output)
++{
++  auto& text = *static_cast<std::string*>(output);
++  const auto bytes = size * count;
++  if (text.size() + bytes > 4096) return 0;
++  text.append(data, bytes);
++  return bytes;
++}
++
++std::string Encode(CURL_HANDLE* easy, const char* value)
++{
++  char* escaped = curl_easy_escape(easy, value, 0);
++  std::string result = escaped ? escaped : "";
++  curl_free(escaped);
++  return result;
++}
++} // namespace
++
++using namespace XFILE;
++
++CBrokerWarmup::CBrokerWarmup(std::string endpoint, std::string credential, std::string route,
++                           std::string ca)
++  : m_endpoint(std::move(endpoint)), m_credential(std::move(credential)),
++    m_route(std::move(route)), m_ca(std::move(ca))
++{
++  while (!m_endpoint.empty() && m_endpoint.back() == '/') m_endpoint.pop_back();
++}
++
++CBrokerWarmup::~CBrokerWarmup()
++{
++  // The owning pool closes its tunnel on disposal; broker detach/expiry handles
++  // lost cleanup. Never perform control I/O while Kodi holds the pool lock.
++  curl_slist_free_all(m_headers);
++}
++
++bool CBrokerWarmup::Post(const std::string& operation, const std::string& body, std::string* reply)
++{
++  auto* easy = curl_easy_init();
++  if (!easy) return false;
++  const auto url = m_endpoint + "/warmup/v1/" + operation;
++  auto* headers = curl_slist_append(nullptr, ("X-Broker-Control: " + m_credential).c_str());
++  headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
++  std::string text;
++  curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
++  curl_easy_setopt(easy, CURLOPT_PROXY, "");
++  curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
++  curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
++  curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
++  curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body.c_str());
++  curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
++  curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, 250L);
++  curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 500L);
++  curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
++  if (!m_ca.empty()) curl_easy_setopt(easy, CURLOPT_CAINFO, m_ca.c_str());
++  curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, Collect);
++  curl_easy_setopt(easy, CURLOPT_WRITEDATA, &text);
++  const auto result = curl_easy_perform(easy);
++  long status{0};
++  curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
++  curl_easy_cleanup(easy);
++  curl_slist_free_all(headers);
++  if (reply) *reply = text;
++  return result == CURLE_OK && status == 200;
++}
++
++bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url)
++{
++  if (m_state != State::EMPTY || (m_route != "direct" && m_route != "regional")) return false;
++  auto* parsed = curl_url();
++  char *host{nullptr}, *port{nullptr}, *scheme{nullptr};
++  const bool valid = parsed && curl_url_set(parsed, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK &&
++      curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && std::string(scheme) == "https" &&
++      curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
++      curl_url_get(parsed, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK;
++  const auto body = valid ? "host=" + Encode(easy, host) + "&port=" + port + "&route=" + m_route : "";
++  curl_free(host); curl_free(port); curl_free(scheme); curl_url_cleanup(parsed);
++  std::string reply;
++  if (!valid || !Post("ticket", body, &reply) || reply.size() != 56 || reply.rfind("ticket=", 0) != 0)
++    return false;
++  m_ticket = reply.substr(7, 48);
++  if (!std::all_of(m_ticket.begin(), m_ticket.end(), [](char c) {
++      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return false;
++  m_headers = curl_slist_append(nullptr, ("X-Broker-Warmup: " + m_ticket).c_str());
++  curl_easy_setopt(easy, CURLOPT_PROXYHEADER, m_headers);
++  curl_easy_setopt(easy, CURLOPT_HEADEROPT, CURLHEADER_SEPARATE);
++  curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, nullptr);
++  curl_easy_setopt(easy, CURLOPT_POSTFIELDS, nullptr);
++  curl_easy_setopt(easy, CURLOPT_POST, 0L);
++  curl_easy_setopt(easy, CURLOPT_NOBODY, 1L);
++  curl_easy_setopt(easy, CURLOPT_RANGE, nullptr);
++  curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
++  curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
++  curl_easy_setopt(easy, CURLOPT_VERBOSE, 0L);
++  curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 3000L);
++  m_state = State::PREPARING;
++  return true;
++}
++
++bool CBrokerWarmup::Arm(CURL_HANDLE* easy, bool retryRedirect)
++{
++  if (!Warm()) return false;
++  m_retryRedirect = retryRedirect;
++  std::random_device random;
++  m_attempt.clear();
++  for (int i = 0; i < 32; ++i) m_attempt += "0123456789abcdef"[random() & 15];
++  curl_easy_setopt(easy, CURLOPT_PREREQFUNCTION, BeforeRequest);
++  curl_easy_setopt(easy, CURLOPT_PREREQDATA, this);
++  curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
++  curl_easy_setopt(easy, CURLOPT_VERBOSE, 0L);
++  // Do not follow a redirect with ownership of the previous authority/socket.
++  curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
++  m_state = State::PENDING;
++  return true;
++}
++
++std::string CBrokerWarmup::Ownership() const
++{
++  return "ticket=" + m_ticket + (m_attempt.empty() ? "" : "&attempt=" + m_attempt);
++}
++
++int CBrokerWarmup::BeforeRequest(void* opaque, char*, char*, int, int localPort)
++{
++  auto& self = *static_cast<CBrokerWarmup*>(opaque);
++  // Auth negotiation can invoke the callback again. Once an HTTP request may
++  // have been sent, never authorize an automatic cold replay of a POST/body.
++  if (self.m_prerequisitePassed)
++    return localPort == self.m_port ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
++  if (!self.Promote(localPort)) return CURL_PREREQFUNC_ABORT;
++  self.m_prerequisitePassed = true;
++  return CURL_PREREQFUNC_OK;
++}
++
++bool CBrokerWarmup::Promote(int localPort)
++{
++  if (m_state != State::PENDING || localPort != m_port ||
++      !Post("promote", Ownership() + "&source_port=" + std::to_string(localPort)))
++  {
++    m_retryCold = true; // No HTTP request has been sent on this attempt.
++    return false;
++  }
++  m_acknowledged = true;
++  return true;
++}
++
++bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
++{
++  if (!Active()) return m_state == State::WARM || m_state == State::DONE;
++  long status{0};
++  curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
++  if (m_state == State::PENDING && m_retryRedirect && result == CURLE_OK && status >= 300 && status < 400)
++    m_retryCold = true; // A complete redirect to an ordinary, bodyless GET.
++  if (result == CURLE_OK && status >= 200 && status < 300)
++  {
++    if (m_state == State::PREPARING)
++    {
++      curl_easy_getinfo(easy, CURLINFO_LOCAL_PORT, &m_port);
++      if (m_port) { m_state = State::WARM; return true; }
++    }
++    else if (Post("complete", Ownership()))
++    {
++      m_state = State::DONE;
++      m_credential.clear();
++      return true;
++    }
++  }
++  Abort(easy);
++  return false;
++}
++
++void CBrokerWarmup::Abort(CURL_HANDLE* easy)
++{
++  if (m_state != State::FAILED && m_state != State::DONE && !m_ticket.empty())
++    Post("cancel", Ownership());
++  curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
++  m_state = State::FAILED;
++}
+diff --git a/xbmc/filesystem/BrokerWarmup.h b/xbmc/filesystem/BrokerWarmup.h
+new file mode 100644
+index 0000000..911f4bd
+--- /dev/null
++++ b/xbmc/filesystem/BrokerWarmup.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include <string>
++
++typedef void CURL_HANDLE;
++struct curl_slist;
++
++namespace XFILE
++{
++// Owned by ONE pooled easy/multi pair, never shared with a duplicated handle.
++// No provider token, body, manifest or DRM session is cached here.
++class CBrokerWarmup
++{
++public:
++  CBrokerWarmup(std::string endpoint, std::string credential, std::string route,
++               std::string ca = {});
++  ~CBrokerWarmup();
++  CBrokerWarmup(const CBrokerWarmup&) = delete;
++  CBrokerWarmup& operator=(const CBrokerWarmup&) = delete;
++  bool Prepare(CURL_HANDLE* easy, const std::string& url);
++  bool Arm(CURL_HANDLE* easy, bool retryRedirect = false);
++  bool Promote(int localPort);
++  bool Finish(CURL_HANDLE* easy, int result);
++  void Abort(CURL_HANDLE* easy);
++  bool Warm() const { return m_state == State::WARM; }
++  bool Active() const { return m_state == State::PREPARING || m_state == State::PENDING; }
++  bool RetryCold() const { return m_retryCold; }
++  bool Acknowledged() const { return m_acknowledged; }
++
++private:
++  enum class State { EMPTY, PREPARING, WARM, PENDING, DONE, FAILED };
++  static int BeforeRequest(void* opaque, char*, char*, int, int localPort);
++  bool Post(const std::string& operation, const std::string& body, std::string* reply = nullptr);
++  std::string Ownership() const;
++  State m_state{State::EMPTY};
++  std::string m_endpoint, m_credential, m_route, m_ca, m_ticket, m_attempt;
++  curl_slist* m_headers{nullptr};
++  long m_port{0};
++  bool m_retryCold{false};
++  bool m_acknowledged{false};
++  bool m_retryRedirect{false};
++  bool m_prerequisitePassed{false};
++};
++} // namespace XFILE
+diff --git a/xbmc/filesystem/CMakeLists.txt b/xbmc/filesystem/CMakeLists.txt
+index 8d2336a..45af23f 100644
+--- a/xbmc/filesystem/CMakeLists.txt
++++ b/xbmc/filesystem/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(SOURCES AddonsDirectory.cpp
++            BrokerWarmup.cpp
+             AudioBookFileDirectory.cpp
+             CacheStrategy.cpp
+             CircularCache.cpp
+@@ -61,6 +62,7 @@ set(SOURCES AddonsDirectory.cpp
+             ZipManager.cpp)
+ 
+ set(HEADERS AddonsDirectory.h
++            BrokerWarmup.h
+             CacheStrategy.h
+             CircularCache.h
+             CurlFile.h
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 095bfcd..b8e403a 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -11,6 +11,8 @@
+ #include "File.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "addons/Addon.h"
++#include "addons/AddonManager.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "network/DNSNameCache.h"
+ #include "settings/AdvancedSettings.h"
+@@ -388,6 +390,8 @@ long CCurlFile::CReadState::Connect(unsigned int size)
+ 
+ void CCurlFile::CReadState::Disconnect()
+ {
++  if (m_warmup && m_warmup->Active())
++    m_warmup->Abort(m_easyHandle);
+   if(m_multiHandle && m_easyHandle)
+     g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
+ 
+@@ -879,7 +883,9 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+ 
+         if (name == "broker-routing")
+           continue;
+-        if (name == "auth")
++        if (name == "broker-warmup")
++          continue; // Local VFS control, never an origin HTTP header.
++        else if (name == "auth")
+         {
+           m_httpauth = value;
+           StringUtils::ToLower(m_httpauth);
+@@ -1090,6 +1096,17 @@ bool CCurlFile::Open(const CURL& url)
+   CURL url2(url);
+   ParseAndCorrectUrl(url2);
+ 
++  const auto advanced = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
++  const auto warmRoute = url.GetProtocolOption("broker-warmup");
++  const bool preparing = !warmRoute.empty();
++  // Explicit opt-in only. The proxy binds the claimed route to its listener.
++  if (preparing && (!advanced->m_brokerWarmup || !url2.IsProtocol("https") ||
++      (warmRoute != "direct" && warmRoute != "regional") ||
++      m_brokerRoute.compare(0, 7, "http://") != 0))
++    return false;
++  const auto poolRoute = advanced->m_brokerWarmup && !m_brokerRoute.empty()
++      ? m_brokerRoute + ":" + std::to_string(url2.GetPort()) : std::string{};
++
+   std::string redactPath = CURL::GetRedacted(m_url);
+   CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
+ 
+@@ -1098,7 +1115,29 @@ bool CCurlFile::Open(const CURL& url)
+     g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
+                                 url2.GetHostName().c_str(),
+                                 &m_state->m_easyHandle,
+-                                &m_state->m_multiHandle);
++                                &m_state->m_multiHandle, poolRoute);
++
++  m_state->m_warmup = g_curlInterface.GetWarmup(m_state->m_easyHandle);
++  if (preparing)
++  {
++    // Preparing a busy/previously prepared pair would create ambiguous tickets.
++    // Prefer a fresh, bounded pair; ordinary foreground opens consume warmth.
++    if (m_state->m_warmup)
++    {
++      g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
++      m_state->m_warmup.reset();
++      g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
++                                  &m_state->m_easyHandle, &m_state->m_multiHandle, poolRoute);
++    }
++    ADDON::AddonPtr isa;
++    std::string endpoint, credential;
++    if (!CServiceBroker::GetAddonMgr().GetAddon("inputstream.adaptive", isa, ADDON::OnlyEnabled::CHOICE_YES) ||
++        !isa->GetSettingString("adaptivestream.broker.endpoint", endpoint) ||
++        !isa->GetSettingString("adaptivestream.broker.token", credential) || endpoint.empty() || credential.empty())
++      return false;
++    m_state->m_warmup = std::make_shared<CBrokerWarmup>(endpoint, credential, warmRoute, advanced->m_caTrustFile);
++    g_curlInterface.SetWarmup(m_state->m_easyHandle, m_state->m_warmup);
++  }
+ 
+   // setup common curl options
+   SetCommonOptions(m_state,
+@@ -1107,8 +1146,43 @@ bool CCurlFile::Open(const CURL& url)
+   m_state->m_sendRange = m_seekable;
+   m_state->m_bRetry = m_allowRetry;
+ 
++  if (preparing)
++  {
++    m_state->m_sendRange = false;
++    m_state->m_bRetry = false;
++    if (!m_state->m_warmup->Prepare(m_state->m_easyHandle, m_url)) return false;
++  }
++  else if (m_state->m_warmup && m_state->m_warmup->Warm())
++  {
++    m_state->m_warmup->Arm(m_state->m_easyHandle, !m_postdataset && m_customrequest.empty());
++    m_state->m_bRetry = false;
++  }
++
+   m_httpresponse = m_state->Connect(m_bufferSize);
+ 
++  if (!preparing && m_state->m_warmup && m_state->m_warmup->RetryCold() && !m_state->m_cancelled)
++  {
++    // Prerequisite failed before HTTP was sent, or a bodyless GET returned a
++    // complete redirect. Destroy the uncertain pool, then one normal open.
++    m_state->Disconnect();
++    g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
++    m_state->m_warmup.reset();
++    g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
++                                &m_state->m_easyHandle, &m_state->m_multiHandle, poolRoute);
++    SetCommonOptions(m_state, m_failOnError);
++    SetRequestHeaders(m_state);
++    m_state->m_sendRange = m_seekable;
++    m_state->m_bLastError = false;
++    m_state->m_bRetry = m_allowRetry;
++    m_httpresponse = m_state->Connect(m_bufferSize);
++  }
++  if (preparing)
++  {
++    m_seekable = false;
++    m_state->m_fileSize = 0;
++    return m_state->m_warmup->Warm();
++  }
++
+   if (m_httpresponse <= 0 || (m_failOnError && m_httpresponse >= 400))
+   {
+     std::string error;
+@@ -1721,6 +1795,22 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want)
+     {
+       if (result == CURLM_OK)
+       {
++        if (m_warmup && m_warmup->Active())
++        {
++          // Observe DONE before returning buffered bytes: a complete network
++          // response can already be waiting in Kodi's read buffer.
++          int remaining;
++          while (auto* message = g_curlInterface.multi_info_read(m_multiHandle, &remaining))
++            if (message->msg == CURLMSG_DONE && message->easy_handle == m_easyHandle)
++            {
++              if (!m_warmup->Finish(m_easyHandle, message->data.result))
++              {
++                m_bLastError = true;
++                return FILLBUFFER_FAIL;
++              }
++              return FILLBUFFER_OK;
++            }
++        }
+         /* if we still have stuff in buffer, we are fine */
+         if (m_buffer.getMaxReadSize())
+           return FILLBUFFER_OK;
+diff --git a/xbmc/filesystem/CurlFile.h b/xbmc/filesystem/CurlFile.h
+index 16ed449..5e7e3a4 100644
+--- a/xbmc/filesystem/CurlFile.h
++++ b/xbmc/filesystem/CurlFile.h
+@@ -9,10 +9,12 @@
+ #pragma once
+ 
+ #include "IFile.h"
++#include "BrokerWarmup.h"
+ #include "utils/HttpHeader.h"
+ #include "utils/RingBuffer.h"
+ 
+ #include <map>
++#include <memory>
+ #include <string>
+ 
+ typedef void CURL_HANDLE;
+@@ -136,6 +138,7 @@ namespace XFILE
+           void SetResume(void);
+           long Connect(unsigned int size);
+           void Disconnect();
++          std::shared_ptr<CBrokerWarmup> m_warmup;
+       };
+ 
+     protected:
+diff --git a/xbmc/filesystem/DllLibCurl.cpp b/xbmc/filesystem/DllLibCurl.cpp
+index c2c215a..752eff7 100644
+--- a/xbmc/filesystem/DllLibCurl.cpp
++++ b/xbmc/filesystem/DllLibCurl.cpp
+@@ -9,6 +9,9 @@
+ #include "DllLibCurl.h"
+ 
+ #include "threads/SystemClock.h"
++#include "ServiceBroker.h"
++#include "settings/SettingsComponent.h"
++#include "settings/AdvancedSettings.h"
+ #include "utils/log.h"
+ 
+ #include <assert.h>
+@@ -139,8 +142,8 @@ DllLibCurlGlobal::~DllLibCurlGlobal()
+ void DllLibCurlGlobal::CheckIdle()
+ {
+   std::unique_lock<CCriticalSection> lock(m_critSection);
+-  /* 20 seconds idle time before closing handle */
+-  const unsigned int idletime = 30000;
++  const unsigned int idletime = 1000 *
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlIdleTimeout;
+ 
+   VEC_CURLSESSIONS::iterator it = m_sessions.begin();
+   while (it != m_sessions.end())
+@@ -171,7 +174,7 @@ void DllLibCurlGlobal::CheckIdle()
+ void DllLibCurlGlobal::easy_acquire(const char* protocol,
+                                     const char* hostname,
+                                     CURL_HANDLE** easy_handle,
+-                                    CURLM** multi_handle)
++                                    CURLM** multi_handle, const std::string& route)
+ {
+   assert(easy_handle != NULL);
+ 
+@@ -183,7 +186,7 @@ void DllLibCurlGlobal::easy_acquire(const char* protocol,
+     {
+       /* allow reuse of requester is trying to connect to same host */
+       /* curl will take care of any differences in username/password */
+-      if (it.m_protocol.compare(protocol) == 0 && it.m_hostname.compare(hostname) == 0)
++      if (it.m_protocol == protocol && it.m_hostname == hostname && it.m_route == route)
+       {
+         it.m_busy = true;
+         if (easy_handle)
+@@ -211,6 +214,7 @@ void DllLibCurlGlobal::easy_acquire(const char* protocol,
+   session.m_busy = true;
+   session.m_protocol = protocol;
+   session.m_hostname = hostname;
++  session.m_route = route;
+ 
+   if (easy_handle)
+   {
+@@ -229,6 +233,37 @@ void DllLibCurlGlobal::easy_acquire(const char* protocol,
+   CLog::Log(LOGDEBUG, "{} - Created session to {}://{}", __FUNCTION__, protocol, hostname);
+ }
+ 
++std::shared_ptr<XFILE::CBrokerWarmup> DllLibCurlGlobal::GetWarmup(CURL_HANDLE* easy)
++{
++  std::unique_lock<CCriticalSection> lock(m_critSection);
++  for (auto& session : m_sessions)
++    if (session.m_easy == easy) return session.m_warmup;
++  return {};
++}
++
++void DllLibCurlGlobal::SetWarmup(CURL_HANDLE* easy, std::shared_ptr<XFILE::CBrokerWarmup> warmup)
++{
++  std::unique_lock<CCriticalSection> lock(m_critSection);
++  for (auto& session : m_sessions)
++    if (session.m_easy == easy) { session.m_warmup = std::move(warmup); return; }
++}
++
++void DllLibCurlGlobal::Discard(CURL_HANDLE** easy, CURLM** multi)
++{
++  std::unique_lock<CCriticalSection> lock(m_critSection);
++  for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it)
++    if (it->m_easy == *easy)
++    {
++      if (it->m_multi) multi_remove_handle(it->m_multi, it->m_easy);
++      easy_cleanup(it->m_easy);
++      if (it->m_multi) multi_cleanup(it->m_multi);
++      m_sessions.erase(it);
++      break;
++    }
++  *easy = nullptr;
++  *multi = nullptr;
++}
++
+ void DllLibCurlGlobal::easy_release(CURL_HANDLE** easy_handle, CURLM** multi_handle)
+ {
+   std::unique_lock<CCriticalSection> lock(m_critSection);
+@@ -271,6 +306,7 @@ CURL_HANDLE* DllLibCurlGlobal::easy_duphandle(CURL_HANDLE* easy_handle)
+     if (it.m_easy == easy_handle)
+     {
+       SSession session = it;
++      session.m_warmup.reset(); // A new socket cannot inherit ownership.
+       session.m_easy = DllLibCurl::easy_duphandle(easy_handle);
+       m_sessions.push_back(session);
+       return session.m_easy;
+@@ -297,6 +333,7 @@ void DllLibCurlGlobal::easy_duplicate(CURL_HANDLE* easy,
+     if (it.m_easy == easy)
+     {
+       SSession session = it;
++      session.m_warmup.reset();
+       if (easy_out && easy)
+         session.m_easy = *easy_out;
+       else
+diff --git a/xbmc/filesystem/DllLibCurl.h b/xbmc/filesystem/DllLibCurl.h
+index 760f28d..4681d93 100644
+--- a/xbmc/filesystem/DllLibCurl.h
++++ b/xbmc/filesystem/DllLibCurl.h
+@@ -9,8 +9,10 @@
+ #pragma once
+ 
+ #include "threads/CriticalSection.h"
++#include "BrokerWarmup.h"
+ 
+ #include <stdio.h>
++#include <memory>
+ #include <string>
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -73,7 +75,10 @@ public:
+   void easy_acquire(const char* protocol,
+                     const char* hostname,
+                     CURL_HANDLE** easy_handle,
+-                    CURLM** multi_handle);
++                    CURLM** multi_handle, const std::string& route = {});
++  std::shared_ptr<XFILE::CBrokerWarmup> GetWarmup(CURL_HANDLE* easy);
++  void SetWarmup(CURL_HANDLE* easy, std::shared_ptr<XFILE::CBrokerWarmup> warmup);
++  void Discard(CURL_HANDLE** easy, CURLM** multi);
+   void easy_release(CURL_HANDLE** easy_handle, CURLM** multi_handle);
+   void easy_duplicate(CURL_HANDLE* easy,
+                       const CURLM* multi,
+@@ -91,6 +96,8 @@ public:
+         m_idletimestamp; // timestamp of when this object when idle
+     std::string m_protocol;
+     std::string m_hostname;
++    std::string m_route;
++    std::shared_ptr<XFILE::CBrokerWarmup> m_warmup;
+     bool m_busy;
+     CURL_HANDLE* m_easy;
+     CURLM* m_multi;
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index cc06244..27913f6 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -362,6 +362,8 @@ void CAdvancedSettings::Initialize()
+   m_curllowspeedtime = 20;
+   m_curlretries = 2;
+   m_curlKeepAliveInterval = 30;
++  m_curlIdleTimeout = 30;
++  m_brokerWarmup = false;
+   m_curlDisableIPV6 = false;      //Certain hardware/OS combinations have trouble
+                                   //with ipv6.
+   m_curlDisableHTTP2 = false;
+@@ -847,6 +849,8 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetInt(pElement, "curllowspeedtime", m_curllowspeedtime, 1, 1000);
+     XMLUtils::GetInt(pElement, "curlretries", m_curlretries, 0, 10);
+     XMLUtils::GetInt(pElement, "curlkeepaliveinterval", m_curlKeepAliveInterval, 0, 300);
++    XMLUtils::GetInt(pElement, "curlidletimeout", m_curlIdleTimeout, 0, 120);
++    XMLUtils::GetBoolean(pElement, "brokerwarmup", m_brokerWarmup);
+     XMLUtils::GetBoolean(pElement, "disableipv6", m_curlDisableIPV6);
+     XMLUtils::GetBoolean(pElement, "disablehttp2", m_curlDisableHTTP2);
+     XMLUtils::GetString(pElement, "catrustfile", m_caTrustFile);
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 5abbed2..b48fcb5 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -290,6 +290,8 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     int m_curllowspeedtime;
+     int m_curlretries;
+     int m_curlKeepAliveInterval;    // seconds
++    int m_curlIdleTimeout;         // pooled socket retention, seconds
++    bool m_brokerWarmup;
+     bool m_curlDisableIPV6;
+     bool m_curlDisableHTTP2;
+ 
