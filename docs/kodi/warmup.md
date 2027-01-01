@@ -186,3 +186,10 @@ Probe version 3 uses native `xbmcvfs.copy` for the foreground transfer. Kodi
 responses can therefore appear empty even after a completed native transfer.
 The manifest is copied to a private temporary directory and removed after
 parsing. No Kodi or broker rebuild is needed for this probe-only update.
+
+## 7+/Channel 4 integration
+
+The `feature/isa-warmup-integration` branch adds Kodi patch 900.13 and IPTV
+Simple revision 4. See [matched components and build](live-warmup.md).
+Prepared lifetime is now selected by Broker routing (60 seconds by default,
+5–85 seconds) independently of ordinary curlidletimeout.

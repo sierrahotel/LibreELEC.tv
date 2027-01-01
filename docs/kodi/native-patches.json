@@ -1,5 +1,5 @@
 {
-  "development_commit": "8d3c42480c5c5fa2592f2c4344135c017ef32d2c",
+  "development_commit": "9b352fdea7339c1c4d77948c9cda3f50ca65ebbc",
   "libreelec_base": "2e3478f8b7541c956cd42cb142145653976f4735",
   "files": [
     {
@@ -106,6 +106,22 @@
       "source": "Omega/rapidjson/patches/rapidjson-0002-remove-invalid-stringref-assignment.patch",
       "path": "packages/devel/rapidjson/patches/rapidjson-0002-remove-invalid-stringref-assignment.patch",
       "git_blob_sha": "b3be41908744b0111feecf7f293b8ebc4f7aaf92"
+    },
+    {
+      "source": "Omega/kodi/patches/kodi-900.13-provider-warmup.patch",
+      "path": "packages/mediacenter/kodi/patches/kodi-900.13-provider-warmup.patch",
+      "git_blob_sha": "7b1940e6110f158b8e44289305622d5f848814e5"
+    },
+    {
+      "source": "Omega/pvr.iptvsimple/package.mk",
+      "path": "packages/mediacenter/kodi-binary-addons/pvr.iptvsimple/package.mk",
+      "git_blob_sha": "eceef0b2578bf84afbbeaf1eeb5e0a30df8b0a65"
+    },
+    {
+      "source": "Omega/pvr.iptvsimple/patches/900-warmup-catalogue.patch",
+      "path": "packages/mediacenter/kodi-binary-addons/pvr.iptvsimple/patches/900-warmup-catalogue.patch",
+      "git_blob_sha": "774473dd62740499009c53f3c81771e060bcb4a7"
     }
-  ]
+  ],
+  "integration_base": "cc14ecc5e4f7ab7b35249775213da1846733a1cc"
 }

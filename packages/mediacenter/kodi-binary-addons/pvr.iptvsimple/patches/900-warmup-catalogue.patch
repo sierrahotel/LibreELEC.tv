@@ -1,0 +1,127 @@
+diff --git a/src/IptvSimple.cpp b/src/IptvSimple.cpp
+index e93531e..3e58564 100644
+--- a/src/IptvSimple.cpp
++++ b/src/IptvSimple.cpp
+@@ -6,6 +6,8 @@
+  */
+ 
+ #include "IptvSimple.h"
++#include "iptvsimple/WarmupCatalogue.h"
++#include <kodi/Filesystem.h>
+ 
+ #include "iptvsimple/InstanceSettings.h"
+ #include "iptvsimple/utilities/Logger.h"
+@@ -24,6 +26,7 @@ using namespace kodi::tools;
+ 
+ IptvSimple::IptvSimple(const kodi::addon::IInstanceInfo& instance) : iptvsimple::IConnectionListener(instance), m_settings(new InstanceSettings(*this, instance))
+ {
++  m_warmupInstance = instance.GetNumber();
+   m_channels.Clear();
+   m_channelGroups.Clear();
+   m_providers.Clear();
+@@ -221,7 +224,16 @@ PVR_ERROR IptvSimple::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet&
+ {
+   std::lock_guard<std::mutex> lock(m_mutex);
+ 
+-  return m_channels.GetChannels(results, radio);
++  const auto result = m_channels.GetChannels(results, radio);
++  if (result == PVR_ERROR_NO_ERROR)
++  {
++    std::vector<std::pair<int, std::string>> catalogue;
++    for (const auto& channel : m_channels.GetChannelsList())
++      catalogue.emplace_back(channel.GetUniqueId(), channel.GetStreamURL());
++    WriteWarmupCatalogue(kodi::vfs::TranslateSpecialProtocol(m_settings->GetUserPath()),
++                         m_warmupInstance, catalogue);
++  }
++  return result;
+ }
+ 
+ PVR_ERROR IptvSimple::GetChannelStreamProperties(const kodi::addon::PVRChannel& channel, std::vector<kodi::addon::PVRStreamProperty>& properties)
+diff --git a/src/IptvSimple.h b/src/IptvSimple.h
+index 11c3153..99a2fe0 100644
+--- a/src/IptvSimple.h
++++ b/src/IptvSimple.h
+@@ -94,6 +94,7 @@ private:
+ 
+   std::shared_ptr<iptvsimple::InstanceSettings> m_settings;
+ 
++  unsigned int m_warmupInstance{0};
+   iptvsimple::data::Channel m_currentChannel{m_settings};
+   iptvsimple::Providers m_providers{m_settings};
+   iptvsimple::Channels m_channels{m_settings};
+diff --git a/src/iptvsimple/WarmupCatalogue.h b/src/iptvsimple/WarmupCatalogue.h
+new file mode 100644
+index 0000000..04dfc0b
+--- /dev/null
++++ b/src/iptvsimple/WarmupCatalogue.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++#include <string>
++#include <set>
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <utility>
++#include <vector>
++#if defined(__linux__) && !defined(__ANDROID__)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace iptvsimple
++{
++// A read-only channel map for the same-UID Kodi coordinator. No stream
++// properties, catch-up state, authentication or playback methods are invoked.
++inline bool WriteWarmupCatalogue(const std::string& profile, unsigned int instance,
++                                const std::vector<std::pair<int, std::string>>& channels)
++{
++#if defined(__linux__) && !defined(__ANDROID__)
++  const std::string directory = profile + "/broker-warmup";
++  if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) return false;
++  struct stat info{};
++  if (lstat(directory.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) ||
++      info.st_uid != geteuid() || (info.st_mode & 0777) != 0700) return false;
++  const auto quote = [](const std::string& value) {
++    std::string out = "\"";
++    for (const unsigned char c : value)
++      if (c == '\\' || c == '"') { out += '\\'; out += c; }
++      else if (c < 32) { out += "\\u00"; out += "0123456789abcdef"[c >> 4]; out += "0123456789abcdef"[c & 15]; }
++      else out += c;
++    return out + '"';
++  };
++  std::string text = "{\"version\":1,\"instance\":" + std::to_string(instance) + ",\"channels\":{";
++  unsigned int count = 0;
++  std::set<int> identifiers;
++  for (const auto& [uid, url] : channels)
++  {
++    if (url.size() > 8192 || (url.rfind("plugin://slyguy.7plus/", 0) != 0 &&
++        url.rfind("plugin://plugin.video.catchuptvandmore/", 0) != 0)) continue;
++    if (!identifiers.insert(uid).second || ++count > 4096) return false;
++    if (count > 1) text += ',';
++    text += quote(std::to_string(uid)) + ':' + quote(url);
++    if (text.size() > 2 * 1024 * 1024) return false;
++  }
++  text += "}}\n";
++  std::string name = directory + "/.catalogue-XXXXXX";
++  std::vector<char> path(name.begin(), name.end()); path.push_back('\0');
++  const int fd = mkstemp(path.data());
++  if (fd < 0) return false;
++  size_t written = 0;
++  while (written < text.size())
++  {
++    const auto n = write(fd, text.data() + written, text.size() - written);
++    if (n <= 0) break;
++    written += n;
++  }
++  const bool closed = close(fd) == 0;
++  const std::string destination = directory + "/channels-" + std::to_string(instance) + ".json";
++  const bool ok = written == text.size() && closed && rename(path.data(), destination.c_str()) == 0;
++  if (!ok) unlink(path.data());
++  return ok;
++#else
++  return false;
++#endif
++}
++}

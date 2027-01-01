@@ -36,6 +36,10 @@ def main():
         patch = Path(__file__).resolve().parents[2] / "packages/mediacenter/kodi/patches/kodi-900.12-broker-warmup.patch"
         subprocess.run(["git", "apply", "--include=xbmc/filesystem/BrokerWarmup.cpp",
                         "--include=xbmc/filesystem/BrokerWarmup.h", str(patch)], cwd=extracted, check=True)
+        integration = patch.with_name("kodi-900.13-provider-warmup.patch")
+        if integration.exists():
+            subprocess.run(["git", "apply", "--include=xbmc/filesystem/BrokerWarmup.cpp",
+                            "--include=xbmc/filesystem/BrokerWarmup.h", str(integration)], cwd=extracted, check=True)
         helper = extracted / "xbmc/filesystem"
         if a.kodi_source:
             for name in ("BrokerWarmup.cpp", "BrokerWarmup.h"):

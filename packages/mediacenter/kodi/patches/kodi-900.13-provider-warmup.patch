@@ -1,0 +1,291 @@
+diff --git a/xbmc/filesystem/BrokerWarmup.cpp b/xbmc/filesystem/BrokerWarmup.cpp
+index 7de5bbc..f2fd9a8 100644
+--- a/xbmc/filesystem/BrokerWarmup.cpp
++++ b/xbmc/filesystem/BrokerWarmup.cpp
+@@ -32,9 +32,10 @@ std::string Encode(CURL_HANDLE* easy, const char* value)
+ using namespace XFILE;
+ 
+ CBrokerWarmup::CBrokerWarmup(std::string endpoint, std::string credential, std::string route,
+-                           std::string ca)
++                           std::string ca, int lifetime, std::string owner)
+   : m_endpoint(std::move(endpoint)), m_credential(std::move(credential)),
+-    m_route(std::move(route)), m_ca(std::move(ca))
++    m_route(std::move(route)), m_ca(std::move(ca)), m_lifetime(lifetime), m_owner(std::move(owner)),
++    m_expires(std::chrono::steady_clock::now() + std::chrono::seconds(lifetime))
+ {
+   while (!m_endpoint.empty() && m_endpoint.back() == '/') m_endpoint.pop_back();
+ }
+@@ -85,7 +86,8 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url)
+       curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && std::string(scheme) == "https" &&
+       curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+       curl_url_get(parsed, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK;
+-  const auto body = valid ? "host=" + Encode(easy, host) + "&port=" + port + "&route=" + m_route : "";
++  auto body = valid ? "host=" + Encode(easy, host) + "&port=" + port + "&route=" + m_route : "";
++  if (m_lifetime) body += "&seconds=" + std::to_string(m_lifetime);
+   curl_free(host); curl_free(port); curl_free(scheme); curl_url_cleanup(parsed);
+   std::string reply;
+   if (!valid || !Post("ticket", body, &reply) || reply.size() != 56 || reply.rfind("ticket=", 0) != 0)
+diff --git a/xbmc/filesystem/BrokerWarmup.h b/xbmc/filesystem/BrokerWarmup.h
+index 911f4bd..81fd68f 100644
+--- a/xbmc/filesystem/BrokerWarmup.h
++++ b/xbmc/filesystem/BrokerWarmup.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <string>
++#include <chrono>
+ 
+ typedef void CURL_HANDLE;
+ struct curl_slist;
+@@ -14,7 +15,7 @@ class CBrokerWarmup
+ {
+ public:
+   CBrokerWarmup(std::string endpoint, std::string credential, std::string route,
+-               std::string ca = {});
++               std::string ca = {}, int lifetime = 0, std::string owner = {});
+   ~CBrokerWarmup();
+   CBrokerWarmup(const CBrokerWarmup&) = delete;
+   CBrokerWarmup& operator=(const CBrokerWarmup&) = delete;
+@@ -27,6 +28,9 @@ public:
+   bool Active() const { return m_state == State::PREPARING || m_state == State::PENDING; }
+   bool RetryCold() const { return m_retryCold; }
+   bool Acknowledged() const { return m_acknowledged; }
++  bool HasLifetime() const { return m_lifetime > 0; }
++  bool Expired() const { return HasLifetime() && std::chrono::steady_clock::now() >= m_expires; }
++  bool OwnedBy(const std::string& owner) const { return m_owner == owner; }
+ 
+ private:
+   enum class State { EMPTY, PREPARING, WARM, PENDING, DONE, FAILED };
+@@ -41,5 +45,8 @@ private:
+   bool m_acknowledged{false};
+   bool m_retryRedirect{false};
+   bool m_prerequisitePassed{false};
++  int m_lifetime{0};
++  std::string m_owner;
++  std::chrono::steady_clock::time_point m_expires;
+ };
+ } // namespace XFILE
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index b8e403a..cddc471 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -883,7 +883,7 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+ 
+         if (name == "broker-routing")
+           continue;
+-        if (name == "broker-warmup")
++        if (name == "broker-warmup" || name == "broker-warmup-seconds" || name == "broker-warmup-owner")
+           continue; // Local VFS control, never an origin HTTP header.
+         else if (name == "auth")
+         {
+@@ -1098,7 +1098,11 @@ bool CCurlFile::Open(const CURL& url)
+ 
+   const auto advanced = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+   const auto warmRoute = url.GetProtocolOption("broker-warmup");
+-  const bool preparing = !warmRoute.empty();
++  const bool cancelling = warmRoute == "cancel";
++  const bool preparing = !warmRoute.empty() && !cancelling;
++  const auto warmOwner = url.GetProtocolOption("broker-warmup-owner");
++  if (!warmOwner.empty() && (warmOwner.size() != 32 ||
++      warmOwner.find_first_not_of("0123456789abcdef") != std::string::npos)) return false;
+   // Explicit opt-in only. The proxy binds the claimed route to its listener.
+   if (preparing && (!advanced->m_brokerWarmup || !url2.IsProtocol("https") ||
+       (warmRoute != "direct" && warmRoute != "regional") ||
+@@ -1106,6 +1110,8 @@ bool CCurlFile::Open(const CURL& url)
+     return false;
+   const auto poolRoute = advanced->m_brokerWarmup && !m_brokerRoute.empty()
+       ? m_brokerRoute + ":" + std::to_string(url2.GetPort()) : std::string{};
++  if (cancelling && (!advanced->m_brokerWarmup || !url2.IsProtocol("https") ||
++      m_brokerRoute.compare(0, 7, "http://") != 0)) return false;
+ 
+   std::string redactPath = CURL::GetRedacted(m_url);
+   CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
+@@ -1115,9 +1121,23 @@ bool CCurlFile::Open(const CURL& url)
+     g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
+                                 url2.GetHostName().c_str(),
+                                 &m_state->m_easyHandle,
+-                                &m_state->m_multiHandle, poolRoute);
++                                &m_state->m_multiHandle, poolRoute, preparing,
++                                advanced->m_brokerWarmup && !preparing, cancelling ? warmOwner : std::string{});
+ 
+   m_state->m_warmup = g_curlInterface.GetWarmup(m_state->m_easyHandle);
++  if (cancelling)
++  {
++    // Busy/promoted pairs cannot be borrowed here; only cancel idle warmth.
++    if (m_state->m_warmup && m_state->m_warmup->Warm())
++    {
++      m_state->m_warmup->Abort(m_state->m_easyHandle);
++      g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
++    }
++    else
++      g_curlInterface.easy_release(&m_state->m_easyHandle, &m_state->m_multiHandle);
++    m_state->m_warmup.reset();
++    return true;
++  }
+   if (preparing)
+   {
+     // Preparing a busy/previously prepared pair would create ambiguous tickets.
+@@ -1127,7 +1147,7 @@ bool CCurlFile::Open(const CURL& url)
+       g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
+       m_state->m_warmup.reset();
+       g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
+-                                  &m_state->m_easyHandle, &m_state->m_multiHandle, poolRoute);
++                                  &m_state->m_easyHandle, &m_state->m_multiHandle, poolRoute, true);
+     }
+     ADDON::AddonPtr isa;
+     std::string endpoint, credential;
+@@ -1135,7 +1155,16 @@ bool CCurlFile::Open(const CURL& url)
+         !isa->GetSettingString("adaptivestream.broker.endpoint", endpoint) ||
+         !isa->GetSettingString("adaptivestream.broker.token", credential) || endpoint.empty() || credential.empty())
+       return false;
+-    m_state->m_warmup = std::make_shared<CBrokerWarmup>(endpoint, credential, warmRoute, advanced->m_caTrustFile);
++    int lifetime = 0;
++    if (url.HasProtocolOption("broker-warmup-seconds"))
++    {
++      const auto value = url.GetProtocolOption("broker-warmup-seconds");
++      if (value.empty() || value.size() > 2 || value.find_first_not_of("0123456789") != std::string::npos)
++        return false;
++      lifetime = std::stoi(value);
++      if (lifetime < 5 || lifetime > 85) return false;
++    }
++    m_state->m_warmup = std::make_shared<CBrokerWarmup>(endpoint, credential, warmRoute, advanced->m_caTrustFile, lifetime, warmOwner);
+     g_curlInterface.SetWarmup(m_state->m_easyHandle, m_state->m_warmup);
+   }
+ 
+@@ -1168,7 +1197,7 @@ bool CCurlFile::Open(const CURL& url)
+     g_curlInterface.Discard(&m_state->m_easyHandle, &m_state->m_multiHandle);
+     m_state->m_warmup.reset();
+     g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
+-                                &m_state->m_easyHandle, &m_state->m_multiHandle, poolRoute);
++                                &m_state->m_easyHandle, &m_state->m_multiHandle, poolRoute, true);
+     SetCommonOptions(m_state, m_failOnError);
+     SetRequestHeaders(m_state);
+     m_state->m_sendRange = m_seekable;
+diff --git a/xbmc/filesystem/DllLibCurl.cpp b/xbmc/filesystem/DllLibCurl.cpp
+index 752eff7..afdcc5a 100644
+--- a/xbmc/filesystem/DllLibCurl.cpp
++++ b/xbmc/filesystem/DllLibCurl.cpp
+@@ -152,7 +152,8 @@ void DllLibCurlGlobal::CheckIdle()
+     auto duration =
+         std::chrono::duration_cast<std::chrono::milliseconds>(now - it->m_idletimestamp);
+ 
+-    if (!it->m_busy && duration.count() > idletime)
++    const bool timedWarmup = it->m_warmup && it->m_warmup->Warm() && it->m_warmup->HasLifetime();
++    if (!it->m_busy && (timedWarmup ? it->m_warmup->Expired() : duration.count() > idletime))
+     {
+       CLog::Log(LOGDEBUG, "{} - Closing session to {}://{} (easy={}, multi={})", __FUNCTION__,
+                 it->m_protocol, it->m_hostname, fmt::ptr(it->m_easy), fmt::ptr(it->m_multi));
+@@ -174,38 +175,46 @@ void DllLibCurlGlobal::CheckIdle()
+ void DllLibCurlGlobal::easy_acquire(const char* protocol,
+                                     const char* hostname,
+                                     CURL_HANDLE** easy_handle,
+-                                    CURLM** multi_handle, const std::string& route)
++                                    CURLM** multi_handle, const std::string& route,
++                                    bool fresh, bool preferWarm, const std::string& warmOwner)
+ {
+   assert(easy_handle != NULL);
+ 
+   std::unique_lock<CCriticalSection> lock(m_critSection);
+ 
+-  for (auto& it : m_sessions)
++  for (int pass = 0; pass < (preferWarm ? 2 : 1); ++pass)
+   {
+-    if (!it.m_busy)
++    for (auto& it : m_sessions)
+     {
+-      /* allow reuse of requester is trying to connect to same host */
+-      /* curl will take care of any differences in username/password */
+-      if (it.m_protocol == protocol && it.m_hostname == hostname && it.m_route == route)
++      if (!fresh && !it.m_busy)
+       {
+-        it.m_busy = true;
+-        if (easy_handle)
++        if (!warmOwner.empty() && (!it.m_warmup || !it.m_warmup->Warm() ||
++            !it.m_warmup->OwnedBy(warmOwner))) continue;
++        if (preferWarm && pass == 0 &&
++            (!it.m_warmup || !it.m_warmup->Warm() || it.m_warmup->Expired())) continue;
++        /* allow reuse of requester is trying to connect to same host */
++        /* curl will take care of any differences in username/password */
++        if (it.m_protocol == protocol && it.m_hostname == hostname && it.m_route == route)
+         {
+-          if (!it.m_easy)
+-            it.m_easy = easy_init();
++          it.m_busy = true;
++          if (easy_handle)
++          {
++            if (!it.m_easy)
++              it.m_easy = easy_init();
+ 
+-          *easy_handle = it.m_easy;
+-        }
++            *easy_handle = it.m_easy;
++          }
+ 
+-        if (multi_handle)
+-        {
+-          if (!it.m_multi)
+-            it.m_multi = multi_init();
++          if (multi_handle)
++          {
++            if (!it.m_multi)
++              it.m_multi = multi_init();
+ 
+-          *multi_handle = it.m_multi;
+-        }
++            *multi_handle = it.m_multi;
++          }
+ 
+-        return;
++          return;
++        }
+       }
+     }
+   }
+diff --git a/xbmc/filesystem/DllLibCurl.h b/xbmc/filesystem/DllLibCurl.h
+index 4681d93..59149b2 100644
+--- a/xbmc/filesystem/DllLibCurl.h
++++ b/xbmc/filesystem/DllLibCurl.h
+@@ -75,7 +75,8 @@ public:
+   void easy_acquire(const char* protocol,
+                     const char* hostname,
+                     CURL_HANDLE** easy_handle,
+-                    CURLM** multi_handle, const std::string& route = {});
++                    CURLM** multi_handle, const std::string& route = {},
++                    bool fresh = false, bool preferWarm = false, const std::string& warmOwner = {});
+   std::shared_ptr<XFILE::CBrokerWarmup> GetWarmup(CURL_HANDLE* easy);
+   void SetWarmup(CURL_HANDLE* easy, std::shared_ptr<XFILE::CBrokerWarmup> warmup);
+   void Discard(CURL_HANDLE** easy, CURLM** multi);
+diff --git a/xbmc/pvr/channels/PVRChannelNavigation.cpp b/xbmc/pvr/channels/PVRChannelNavigation.cpp
+index d128ba8..a4b486d 100644
+--- a/xbmc/pvr/channels/PVRChannelNavigation.cpp
++++ b/xbmc/pvr/channels/PVRChannelNavigation.cpp
+@@ -217,10 +217,21 @@ void CPVRChannelNavigation::Publish()
+   packet["active"] = m_order.Position();
+   packet["previous"] = m_order.Previous();
+   CVariant order(CVariant::VariantTypeArray);
++  CVariant iptv(CVariant::VariantTypeObject);
+   std::map<int, int64_t> instances;
+   for (const auto& member : m_members)
+   {
+     const auto& channel = member->Channel();
++    // Additive v1 field: older HTSP readers ignore it. Do not resolve streams
++    // here: IPTV Simple's playback lookup mutates its catch-up/current state.
++    const auto source = CServiceBroker::GetPVRManager().GetClient(channel->ClientID());
++    if (source && source->ID() == "pvr.iptvsimple" && !channel->IsLocked() && !channel->IsHidden())
++    {
++      CVariant ref(CVariant::VariantTypeArray);
++      ref.push_back(source->InstanceID());
++      ref.push_back(channel->UniqueID());
++      iptv[std::to_string(order.size())] = std::move(ref);
++    }
+     auto [instance, inserted] = instances.try_emplace(channel->ClientID(), -1);
+     if (inserted)
+     {
+@@ -234,6 +245,7 @@ void CPVRChannelNavigation::Publish()
+     order.push_back(std::move(entry));
+   }
+   packet["order"] = std::move(order);
++  packet["iptv"] = std::move(iptv);
+ 
+   CVariant predictions(CVariant::VariantTypeArray);
+   for (const int target : m_order.Predictions())
