@@ -69,3 +69,12 @@ borrow age and changed-socket fallback. Rebuild Kodi with this patch; existing
 routing 0.3.0 and provider +broker.2 ZIPs remain valid. No probe target, timeout,
 budget or playback policy changes. See LibreElec-dev tools/live-warmup/ORIGINS.md
 for fields, interpretation and privacy boundaries.
+
+## Selected manifests and liveness
+
+Kodi 900.16 adds broker ticket liveness and proof of ordinary replacement
+connections before foreground HTTP. Deploy the matching broker, routing 0.4.0
+and provider +broker.3 ZIPs. Servers retain their own idle policies; no fixed
+licence timeout or background refresh loop is assumed. The matched guide is
+LibreElec-dev tools/live-warmup/LIVENESS.md. Rebuild Kodi; keep existing ISA and
+IPTV Simple packages.

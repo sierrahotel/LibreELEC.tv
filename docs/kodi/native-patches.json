@@ -1,5 +1,5 @@
 {
-  "development_commit": "05d3f67abce378291d13587dfd1252a09e929ca2",
+  "development_commit": "4a94a7bc8d0af3d67a3ea4a361e70bc830d99996",
   "libreelec_base": "2e3478f8b7541c956cd42cb142145653976f4735",
   "files": [
     {
@@ -125,7 +125,7 @@
     {
       "source": "Omega/kodi/tools/warmup-prototype/integrated-client.cpp",
       "path": "tools/warmup-prototype/integrated-client.cpp",
-      "git_blob_sha": "031385295822da5a35f328d79aae2b4db8dcd532"
+      "git_blob_sha": "c05fa1ac4f4c240d7626d7281f6f755a0eaf4630"
     },
     {
       "source": "Omega/kodi/patches/kodi-900.14-origin-warmup.patch",
@@ -135,14 +135,19 @@
     {
       "source": "Omega/kodi/tools/warmup-prototype/run.py",
       "path": "tools/warmup-prototype/run.py",
-      "git_blob_sha": "64347cd1ee55472e0e171743aa99bbbb459d8908",
-      "source_git_blob_sha": "64f4a279dd07d942db725e022e4fbbb3a3c6b51d",
+      "git_blob_sha": "8b087743d030e201aeb5cb19c28b6d3cbc9111ff",
+      "source_git_blob_sha": "018f7a877336b04caeb1fc16c379213908be98e3",
       "transformation": "Resolve the patch queue from the self-contained LibreELEC.tv package directory."
     },
     {
       "source": "Omega/kodi/patches/kodi-900.15-warmup-diagnostics.patch",
       "path": "packages/mediacenter/kodi/patches/kodi-900.15-warmup-diagnostics.patch",
       "git_blob_sha": "f6467669463b3c3e1ba2681dc169073bff50e04d"
+    },
+    {
+      "source": "Omega/kodi/patches/kodi-900.16-warmup-replacement.patch",
+      "path": "packages/mediacenter/kodi/patches/kodi-900.16-warmup-replacement.patch",
+      "git_blob_sha": "9fcbc1933a5083f182b0f36b3887b0b629255eac"
     }
   ],
   "integration_base": "cc14ecc5e4f7ab7b35249775213da1846733a1cc"

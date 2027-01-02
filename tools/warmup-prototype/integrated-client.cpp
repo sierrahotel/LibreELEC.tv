@@ -159,9 +159,10 @@ int main(int argc, char** argv)
                 << ",\"committed\":" << (committed ? "true" : "false")
                 << ",\"cold_fallback\":" << (coldFallback ? "true" : "false")
                 << ",\"repeated\":" << (repeated ? "true" : "false")
+                << ",\"ordinary\":" << (helper.Ordinary() ? "true" : "false")
                 << ",\"reused\":" << (reused ? "true" : "false") << "}\n";
       if (mode == "success" && !reused) exitCode = 1;
-      if (mode == "fallback" && !coldFallback) exitCode = 1;
+      if (mode == "fallback" && !coldFallback && !(helper.Ordinary() && committed)) exitCode = 1;
       if (mode == "repeat" && !repeated) exitCode = 1;
     }
     curl_easy_cleanup(easy);

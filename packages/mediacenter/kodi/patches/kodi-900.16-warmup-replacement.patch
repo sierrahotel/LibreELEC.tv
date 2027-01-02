@@ -1,0 +1,136 @@
+diff --git a/xbmc/filesystem/BrokerWarmup.cpp b/xbmc/filesystem/BrokerWarmup.cpp
+index 9c29c56..3823146 100644
+--- a/xbmc/filesystem/BrokerWarmup.cpp
++++ b/xbmc/filesystem/BrokerWarmup.cpp
+@@ -145,7 +145,7 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url, bool orig
+ {
+   if (m_state != State::EMPTY || (m_route != "direct" && m_route != "regional")) return false;
+   m_origin = origin;
+-  Diagnostic(std::string("phase=prepare mode=") + (origin ? "origin" : "manifest") + " timeout_ms=" + (origin ? "5000" : "3000"));
++  Diagnostic(std::string("phase=prepare mode=") + (origin ? "origin" : "manifest") + " timeout_ms=" + "5000");
+   auto* parsed = curl_url();
+   char *host{nullptr}, *port{nullptr}, *scheme{nullptr};
+   const bool valid = parsed && curl_url_set(parsed, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK &&
+@@ -169,6 +169,7 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url, bool orig
+     curl_easy_setopt(easy, CURLOPT_USERPWD, nullptr);
+     curl_free(root);
+   }
++  if (valid) { m_host = host; m_destinationPort = port; }
+   auto body = valid ? "host=" + Encode(easy, host) + "&port=" + port + "&route=" + m_route : "";
+   if (m_lifetime) body += "&seconds=" + std::to_string(m_lifetime);
+   curl_free(host); curl_free(port); curl_free(scheme); curl_url_cleanup(parsed);
+@@ -192,7 +193,7 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url, bool orig
+   curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+   curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+   curl_easy_setopt(easy, CURLOPT_VERBOSE, 0L);
+-  curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, origin ? 5000L : 3000L);
++  curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 5000L);
+   m_state = State::PREPARING;
+   return true;
+ }
+@@ -201,6 +202,13 @@ bool CBrokerWarmup::Arm(CURL_HANDLE* easy, bool retryRedirect)
+ {
+   if (!Warm()) return false;
+   Diagnostic("phase=borrow age_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-m_preparedAt).count()) + " expired=" + std::to_string(Expired()));
++  std::string status;
++  if (Post("status", "ticket=" + m_ticket, &status))
++  {
++    m_stale = status == "live=0\n";
++    Diagnostic(std::string("phase=liveness live=") + (m_stale ? "0" : "1"));
++  }
++  // Unknown/older broker: preserve the exact-socket promotion path.
+   m_retryRedirect = retryRedirect;
+   std::random_device random;
+   m_attempt.clear();
+@@ -234,6 +242,26 @@ int CBrokerWarmup::BeforeRequest(void* opaque, char*, char*, int, int localPort)
+ 
+ bool CBrokerWarmup::Promote(int localPort)
+ {
++  if (m_state == State::PENDING && (m_stale || localPort != m_port))
++  {
++    // A different/previously closed tunnel must prove ordinary forwarding on
++    // the selected route BEFORE any HTTP, including a licence POST, is sent.
++    auto* encoding = curl_easy_init();
++    const auto body = encoding ? "ticket=" + m_ticket + "&source_port=" + std::to_string(localPort) +
++        "&host=" + Encode(encoding, m_host.c_str()) + "&port=" + m_destinationPort + "&route=" + m_route : "";
++    if (encoding) curl_easy_cleanup(encoding);
++    if (!body.empty() && Post("ordinary", body))
++    {
++      m_port = localPort;
++      m_ordinary = true;
++      m_state = State::ORDINARY;
++      Diagnostic("phase=ordinary_replacement verified=1 before_http=1");
++      return true;
++    }
++    Diagnostic("phase=fallback reason=ordinary_unverified before_http=1");
++    m_retryCold = true;
++    return false;
++  }
+   const char* reason = m_state != State::PENDING ? "invalid_state" :
+       localPort != m_port ? "socket_changed" :
+       !Post("promote", Ownership() + "&source_port=" + std::to_string(localPort)) ? "control_refused" : nullptr;
+@@ -254,7 +282,7 @@ bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
+   TransferDiagnostic(easy, result, m_state == State::PREPARING ? "probe_result" : "foreground_result");
+   long status{0};
+   curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+-  if (m_state == State::PENDING && m_retryRedirect && result == CURLE_OK && status >= 300 && status < 400)
++  if ((m_state == State::PENDING || m_state == State::ORDINARY) && m_retryRedirect && result == CURLE_OK && status >= 300 && status < 400)
+     m_retryCold = true; // A complete redirect to an ordinary, bodyless GET.
+   const bool originReady = m_state == State::PREPARING && m_origin &&
+       ((status >= 200 && status < 300) || (status >= 400 && status < 500));
+@@ -265,6 +293,13 @@ bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
+       curl_easy_getinfo(easy, CURLINFO_LOCAL_PORT, &m_port);
+       if (m_port) { m_state = State::WARM; m_preparedAt = std::chrono::steady_clock::now(); Diagnostic("phase=prepared"); return true; }
+     }
++    else if (m_state == State::ORDINARY)
++    {
++      Diagnostic("phase=ordinary_completed");
++      m_state = State::DONE;
++      m_credential.clear();
++      return true;
++    }
+     else if (Post("complete", Ownership()))
+     {
+       Diagnostic("phase=completed");
+@@ -281,7 +316,7 @@ bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
+ void CBrokerWarmup::Abort(CURL_HANDLE* easy)
+ {
+   Diagnostic("phase=dispose state=" + std::to_string(static_cast<int>(m_state)));
+-  if (m_state != State::FAILED && m_state != State::DONE && !m_ticket.empty())
++  if (m_state != State::FAILED && m_state != State::DONE && m_state != State::ORDINARY && !m_ticket.empty())
+     Post("cancel", Ownership());
+   curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
+   m_state = State::FAILED;
+diff --git a/xbmc/filesystem/BrokerWarmup.h b/xbmc/filesystem/BrokerWarmup.h
+index cbc4474..8c14d7c 100644
+--- a/xbmc/filesystem/BrokerWarmup.h
++++ b/xbmc/filesystem/BrokerWarmup.h
+@@ -27,7 +27,8 @@ public:
+   bool Finish(CURL_HANDLE* easy, int result);
+   void Abort(CURL_HANDLE* easy);
+   bool Warm() const { return m_state == State::WARM; }
+-  bool Active() const { return m_state == State::PREPARING || m_state == State::PENDING; }
++  bool Active() const { return m_state == State::PREPARING || m_state == State::PENDING || m_state == State::ORDINARY; }
++  bool Ordinary() const { return m_ordinary; }
+   bool RetryCold() const { return m_retryCold; }
+   bool Acknowledged() const { return m_acknowledged; }
+   bool HasLifetime() const { return m_lifetime > 0; }
+@@ -40,7 +41,7 @@ private:
+   std::function<void(const std::string&)> m_diagnostic;
+   unsigned long long m_diagnosticId{0};
+   std::chrono::steady_clock::time_point m_preparedAt;
+-  enum class State { EMPTY, PREPARING, WARM, PENDING, DONE, FAILED };
++  enum class State { EMPTY, PREPARING, WARM, PENDING, DONE, FAILED, ORDINARY };
+   static int BeforeRequest(void* opaque, char*, char*, int, int localPort);
+   bool Post(const std::string& operation, const std::string& body, std::string* reply = nullptr);
+   std::string Ownership() const;
+@@ -53,6 +54,9 @@ private:
+   bool m_retryRedirect{false};
+   bool m_prerequisitePassed{false};
+   bool m_origin{false};
++  bool m_ordinary{false};
++  bool m_stale{false};
++  std::string m_host, m_destinationPort;
+   int m_lifetime{0};
+   std::string m_owner;
+   std::chrono::steady_clock::time_point m_expires;
