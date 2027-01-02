@@ -40,6 +40,10 @@ def main():
         if integration.exists():
             subprocess.run(["git", "apply", "--include=xbmc/filesystem/BrokerWarmup.cpp",
                             "--include=xbmc/filesystem/BrokerWarmup.h", str(integration)], cwd=extracted, check=True)
+        origins = patch.with_name("kodi-900.14-origin-warmup.patch")
+        if origins.exists():
+            subprocess.run(["git", "apply", "--include=xbmc/filesystem/BrokerWarmup.cpp",
+                            "--include=xbmc/filesystem/BrokerWarmup.h", str(origins)], cwd=extracted, check=True)
         helper = extracted / "xbmc/filesystem"
         if a.kodi_source:
             for name in ("BrokerWarmup.cpp", "BrokerWarmup.h"):

@@ -1,0 +1,190 @@
+diff --git a/xbmc/filesystem/BrokerWarmup.cpp b/xbmc/filesystem/BrokerWarmup.cpp
+index f2fd9a8..3279e43 100644
+--- a/xbmc/filesystem/BrokerWarmup.cpp
++++ b/xbmc/filesystem/BrokerWarmup.cpp
+@@ -77,15 +77,33 @@ bool CBrokerWarmup::Post(const std::string& operation, const std::string& body,
+   return result == CURLE_OK && status == 200;
+ }
+ 
+-bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url)
++bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url, bool origin)
+ {
+   if (m_state != State::EMPTY || (m_route != "direct" && m_route != "regional")) return false;
++  m_origin = origin;
+   auto* parsed = curl_url();
+   char *host{nullptr}, *port{nullptr}, *scheme{nullptr};
+   const bool valid = parsed && curl_url_set(parsed, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK &&
+       curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && std::string(scheme) == "https" &&
+       curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+       curl_url_get(parsed, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK;
++  if (valid && origin)
++  {
++    curl_url_set(parsed, CURLUPART_PATH, "/", 0);
++    for (const auto part : {CURLUPART_QUERY, CURLUPART_FRAGMENT, CURLUPART_USER, CURLUPART_PASSWORD})
++      curl_url_set(parsed, part, nullptr, 0);
++    char* root{nullptr};
++    if (curl_url_get(parsed, CURLUPART_URL, &root, CURLU_NO_DEFAULT_PORT) != CURLUE_OK)
++    {
++      curl_free(host); curl_free(port); curl_free(scheme); curl_url_cleanup(parsed);
++      return false;
++    }
++    curl_easy_setopt(easy, CURLOPT_URL, root);
++    curl_easy_setopt(easy, CURLOPT_HTTPHEADER, nullptr);
++    curl_easy_setopt(easy, CURLOPT_COOKIE, nullptr);
++    curl_easy_setopt(easy, CURLOPT_USERPWD, nullptr);
++    curl_free(root);
++  }
+   auto body = valid ? "host=" + Encode(easy, host) + "&port=" + port + "&route=" + m_route : "";
+   if (m_lifetime) body += "&seconds=" + std::to_string(m_lifetime);
+   curl_free(host); curl_free(port); curl_free(scheme); curl_url_cleanup(parsed);
+@@ -102,11 +120,14 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url)
+   curl_easy_setopt(easy, CURLOPT_POSTFIELDS, nullptr);
+   curl_easy_setopt(easy, CURLOPT_POST, 0L);
+   curl_easy_setopt(easy, CURLOPT_NOBODY, 1L);
++  // An origin root can legitimately return 404/405 without invalidating TLS.
++  // No credentials, licence challenge or POST body are sent by this HEAD.
++  if (origin) curl_easy_setopt(easy, CURLOPT_FAILONERROR, 0L);
+   curl_easy_setopt(easy, CURLOPT_RANGE, nullptr);
+   curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+   curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+   curl_easy_setopt(easy, CURLOPT_VERBOSE, 0L);
+-  curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 3000L);
++  curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, origin ? 5000L : 3000L);
+   m_state = State::PREPARING;
+   return true;
+ }
+@@ -164,7 +185,9 @@ bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
+   curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+   if (m_state == State::PENDING && m_retryRedirect && result == CURLE_OK && status >= 300 && status < 400)
+     m_retryCold = true; // A complete redirect to an ordinary, bodyless GET.
+-  if (result == CURLE_OK && status >= 200 && status < 300)
++  const bool originReady = m_state == State::PREPARING && m_origin &&
++      ((status >= 200 && status < 300) || (status >= 400 && status < 500));
++  if (result == CURLE_OK && ((status >= 200 && status < 300) || originReady))
+   {
+     if (m_state == State::PREPARING)
+     {
+diff --git a/xbmc/filesystem/BrokerWarmup.h b/xbmc/filesystem/BrokerWarmup.h
+index 81fd68f..02cd8f6 100644
+--- a/xbmc/filesystem/BrokerWarmup.h
++++ b/xbmc/filesystem/BrokerWarmup.h
+@@ -19,7 +19,7 @@ public:
+   ~CBrokerWarmup();
+   CBrokerWarmup(const CBrokerWarmup&) = delete;
+   CBrokerWarmup& operator=(const CBrokerWarmup&) = delete;
+-  bool Prepare(CURL_HANDLE* easy, const std::string& url);
++  bool Prepare(CURL_HANDLE* easy, const std::string& url, bool origin = false);
+   bool Arm(CURL_HANDLE* easy, bool retryRedirect = false);
+   bool Promote(int localPort);
+   bool Finish(CURL_HANDLE* easy, int result);
+@@ -45,6 +45,7 @@ private:
+   bool m_acknowledged{false};
+   bool m_retryRedirect{false};
+   bool m_prerequisitePassed{false};
++  bool m_origin{false};
+   int m_lifetime{0};
+   std::string m_owner;
+   std::chrono::steady_clock::time_point m_expires;
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 1f6be2c..a8ad8c6 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -883,7 +883,7 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+ 
+         if (name == "broker-routing")
+           continue;
+-        if (name == "broker-warmup" || name == "broker-warmup-seconds" || name == "broker-warmup-owner")
++        if (name == "broker-warmup" || name == "broker-warmup-seconds" || name == "broker-warmup-owner" || name == "broker-warmup-kind")
+           continue; // Local VFS control, never an origin HTTP header.
+         else if (name == "auth")
+         {
+@@ -1100,6 +1100,8 @@ bool CCurlFile::Open(const CURL& url)
+   const auto warmRoute = url.GetProtocolOption("broker-warmup");
+   const bool cancelling = warmRoute == "cancel";
+   const bool preparing = !warmRoute.empty() && !cancelling;
++  const auto warmKind = url.GetProtocolOption("broker-warmup-kind");
++  if (!warmKind.empty() && warmKind != "origin") return false;
+   const auto warmOwner = url.GetProtocolOption("broker-warmup-owner");
+   if (!warmOwner.empty() && (warmOwner.size() != 32 ||
+       warmOwner.find_first_not_of("0123456789abcdef") != std::string::npos)) return false;
+@@ -1109,7 +1111,7 @@ bool CCurlFile::Open(const CURL& url)
+       m_brokerRoute.compare(0, 7, "http://") != 0))
+     return false;
+   const auto poolRoute = advanced->m_brokerWarmup && !m_brokerRoute.empty()
+-      ? m_brokerRoute + ":" + std::to_string(url2.GetPort()) : std::string{};
++      ? m_brokerRoute + ":" + std::to_string(url2.GetPort() ? url2.GetPort() : (url2.IsProtocol("https") ? 443 : 80)) : std::string{};
+   if (cancelling && (!advanced->m_brokerWarmup || !url2.IsProtocol("https") ||
+       m_brokerRoute.compare(0, 7, "http://") != 0)) return false;
+ 
+@@ -1186,7 +1188,7 @@ bool CCurlFile::Open(const CURL& url)
+   {
+     m_state->m_sendRange = false;
+     m_state->m_bRetry = false;
+-    if (!m_state->m_warmup->Prepare(m_state->m_easyHandle, m_url)) return false;
++    if (!m_state->m_warmup->Prepare(m_state->m_easyHandle, m_url, warmKind == "origin")) return false;
+   }
+   else if (m_state->m_warmup && m_state->m_warmup->Warm())
+   {
+diff --git a/xbmc/filesystem/DllLibCurl.cpp b/xbmc/filesystem/DllLibCurl.cpp
+index a0f75d9..dbd1734 100644
+--- a/xbmc/filesystem/DllLibCurl.cpp
++++ b/xbmc/filesystem/DllLibCurl.cpp
+@@ -148,12 +148,19 @@ void DllLibCurlGlobal::CheckIdle()
+   VEC_CURLSESSIONS::iterator it = m_sessions.begin();
+   while (it != m_sessions.end())
+   {
++    // The borrower owns warmup state while busy. Do not even inspect it until
++    // release publishes the idle pair under this same pool lock.
++    if (it->m_busy)
++    {
++      ++it;
++      continue;
++    }
+     auto now = std::chrono::steady_clock::now();
+     auto duration =
+         std::chrono::duration_cast<std::chrono::milliseconds>(now - it->m_idletimestamp);
+ 
+     const bool timedWarmup = it->m_warmup && it->m_warmup->Warm() && it->m_warmup->HasLifetime();
+-    if (!it->m_busy && (timedWarmup ? it->m_warmup->Expired() : duration.count() > idletime))
++    if (timedWarmup ? it->m_warmup->Expired() : duration.count() > idletime)
+     {
+       CLog::Log(LOGDEBUG, "{} - Closing session to {}://{} (easy={}, multi={})", __FUNCTION__,
+                 it->m_protocol, it->m_hostname, fmt::ptr(it->m_easy), fmt::ptr(it->m_multi));
+diff --git a/xbmc/interfaces/legacy/File.h b/xbmc/interfaces/legacy/File.h
+index 01a757a..d600c01 100644
+--- a/xbmc/interfaces/legacy/File.h
++++ b/xbmc/interfaces/legacy/File.h
+@@ -58,18 +58,22 @@ namespace XBMCAddon
+     class File : public AddonClass
+     {
+       XFILE::CFile* file;
++      bool m_opened{false};
+     public:
+       inline File(const String& filepath, const char* mode = NULL) : file(new XFILE::CFile())
+       {
+         DelayedCallGuard dg(languageHook);
+         if (mode && strncmp(mode, "w", 1) == 0)
+-          file->OpenForWrite(filepath,true);
++          m_opened = file->OpenForWrite(filepath,true);
+         else
+-          file->Open(filepath, XFILE::READ_NO_CACHE);
++          m_opened = file->Open(filepath, XFILE::READ_NO_CACHE);
+       }
+ 
+       inline ~File() override { delete file; }
+ 
++      /// Return the actual open result, without requiring a read (e.g. HEAD).
++      inline bool isOpen() const { return m_opened; }
++
+ #if !defined(DOXYGEN_SHOULD_USE_THIS)
+       inline File* __enter__() { return this; }
+       inline void __exit__() { close(); }
+@@ -313,7 +317,7 @@ namespace XBMCAddon
+       ///
+       close();
+ #else
+-      inline void close() { DelayedCallGuard dg(languageHook); file->Close(); }
++      inline void close() { DelayedCallGuard dg(languageHook); file->Close(); m_opened = false; }
+ #endif
+ 
+ #ifndef SWIG

@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <fstream>
+#include <thread>
 
 static CURLcode Perform(CURLM* pool, CURL* easy)
 {
@@ -61,9 +63,21 @@ int main(int argc, char** argv)
                                {}, seconds ? std::atoi(seconds) : 0);
     const std::string mode{argv[5]};
     Configure(easy, argv[3], argv[2], argv[4]);
-    if (!helper.Prepare(easy, argv[3])) return 3;
+    if (!helper.Prepare(easy, argv[3], std::getenv("WARMUP_ORIGIN") != nullptr)) return 3;
     auto code = Perform(pool, easy);
-    if (!helper.Finish(easy, code)) return 4;
+    const bool prepared = helper.Finish(easy, code);
+    if (mode == "prepare_failure")
+    {
+      helper.Abort(easy);
+      curl_easy_cleanup(easy);
+      curl_multi_cleanup(pool);
+      std::cout << "{\"prepared\":" << (prepared ? "true" : "false") << "}\n";
+      return prepared ? 1 : 0;
+    }
+    if (!prepared) return 4;
+    if (const char* gate = std::getenv("WARMUP_RELEASE_PATH"))
+      for (int i=0; i<500 && !std::ifstream(gate).good(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     long warmPort{0}, warmConnects{0};
     curl_easy_getinfo(easy, CURLINFO_LOCAL_PORT, &warmPort);
     curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &warmConnects);
@@ -76,7 +90,15 @@ int main(int argc, char** argv)
     {
       curl_easy_reset(easy);
       Configure(easy, argv[3], argv[2], argv[4]);
-      helper.Arm(easy, true);
+      const bool post = std::getenv("WARMUP_FOREGROUND_POST") != nullptr;
+      curl_slist* foregroundHeaders{nullptr};
+      if (post)
+      {
+        curl_easy_setopt(easy, CURLOPT_POSTFIELDS, "test=foreground-only");
+        foregroundHeaders = curl_slist_append(nullptr, "Authorization: Bearer foreground-test");
+        curl_easy_setopt(easy, CURLOPT_HTTPHEADER, foregroundHeaders);
+      }
+      helper.Arm(easy, !post);
       Body body{&helper, easy, mode == "cancel_on_body"};
       curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, Consume);
       curl_easy_setopt(easy, CURLOPT_WRITEDATA, &body);
@@ -88,6 +110,11 @@ int main(int argc, char** argv)
         code = CURLE_ABORTED_BY_CALLBACK;
       }
       else code = Perform(pool, easy);
+      if (foregroundHeaders)
+      {
+        curl_easy_setopt(easy, CURLOPT_HTTPHEADER, nullptr);
+        curl_slist_free_all(foregroundHeaders);
+      }
       long status{0}, connects{0}, port{0};
       curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
       curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &connects);
