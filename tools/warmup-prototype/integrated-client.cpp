@@ -60,10 +60,12 @@ int main(int argc, char** argv)
     auto* easy = curl_easy_init();
     const char* seconds = std::getenv("WARMUP_PREPARE_SECONDS");
     XFILE::CBrokerWarmup helper(argv[1], std::getenv("WARMUP_CONTROL_TOKEN"), argv[6],
-                               {}, seconds ? std::atoi(seconds) : 0);
+                               {}, seconds ? std::atoi(seconds) : 0, {},
+                               [](const std::string& event) { std::cerr << "[broker-warmup-native] " << event << "\n"; });
     const std::string mode{argv[5]};
     Configure(easy, argv[3], argv[2], argv[4]);
     if (!helper.Prepare(easy, argv[3], std::getenv("WARMUP_ORIGIN") != nullptr)) return 3;
+    if (std::getenv("WARMUP_TEST_SHORT_TIMEOUT")) curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 100L);
     auto code = Perform(pool, easy);
     const bool prepared = helper.Finish(easy, code);
     if (mode == "prepare_failure")

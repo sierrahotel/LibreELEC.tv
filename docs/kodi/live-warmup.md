@@ -60,3 +60,12 @@ LibreElec-dev. Up to four known origins cover two predicted channels; duplicate
 origins share a connection. Licence POSTs, CDM creation and media downloads
 remain foreground operations. Per-origin partial success and cleanup are
 reported explicitly. See LibreElec-dev tools/live-warmup/ORIGINS.md.
+
+## Probe diagnostics
+
+Kodi patch 900.15 adds debug-level `[broker-warmup-native]` records for probe
+HTTP/curl results and timings, server close/keep-alive hints, control outcomes,
+borrow age and changed-socket fallback. Rebuild Kodi with this patch; existing
+routing 0.3.0 and provider +broker.2 ZIPs remain valid. No probe target, timeout,
+budget or playback policy changes. See LibreElec-dev tools/live-warmup/ORIGINS.md
+for fields, interpretation and privacy boundaries.

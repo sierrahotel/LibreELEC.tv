@@ -1,0 +1,224 @@
+diff --git a/xbmc/filesystem/BrokerWarmup.cpp b/xbmc/filesystem/BrokerWarmup.cpp
+index 3279e43..9c29c56 100644
+--- a/xbmc/filesystem/BrokerWarmup.cpp
++++ b/xbmc/filesystem/BrokerWarmup.cpp
+@@ -6,6 +6,9 @@
+ #undef CURL
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <sstream>
+ #include <random>
+ #include <utility>
+ 
+@@ -32,11 +35,14 @@ std::string Encode(CURL_HANDLE* easy, const char* value)
+ using namespace XFILE;
+ 
+ CBrokerWarmup::CBrokerWarmup(std::string endpoint, std::string credential, std::string route,
+-                           std::string ca, int lifetime, std::string owner)
+-  : m_endpoint(std::move(endpoint)), m_credential(std::move(credential)),
++                           std::string ca, int lifetime, std::string owner,
++                           std::function<void(const std::string&)> diagnostic)
++  : m_diagnostic(std::move(diagnostic)), m_endpoint(std::move(endpoint)), m_credential(std::move(credential)),
+     m_route(std::move(route)), m_ca(std::move(ca)), m_lifetime(lifetime), m_owner(std::move(owner)),
+     m_expires(std::chrono::steady_clock::now() + std::chrono::seconds(lifetime))
+ {
++  static std::atomic<unsigned long long> sequence{0};
++  m_diagnosticId = ++sequence;
+   while (!m_endpoint.empty() && m_endpoint.back() == '/') m_endpoint.pop_back();
+ }
+ 
+@@ -44,9 +50,66 @@ CBrokerWarmup::~CBrokerWarmup()
+ {
+   // The owning pool closes its tunnel on disposal; broker detach/expiry handles
+   // lost cleanup. Never perform control I/O while Kodi holds the pool lock.
++  Diagnostic("phase=destroy state=" + std::to_string(static_cast<int>(m_state)) + " expired=" + std::to_string(Expired()));
+   curl_slist_free_all(m_headers);
+ }
+ 
++void CBrokerWarmup::Diagnostic(const std::string& event) const
++{
++  // Fixed fields/numbers only: no URLs, headers, bearer tickets or error buffers.
++  if (m_diagnostic)
++    try { m_diagnostic("id=" + std::to_string(m_diagnosticId) + " " + event); }
++    catch (...) {} // Observability must never change transport ownership.
++}
++
++void CBrokerWarmup::TransferDiagnostic(CURL_HANDLE* easy, int result, const char* phase) const
++{
++  if (!m_diagnostic) return;
++  long status{0}, connects{0}, osError{0};
++  double dns{0}, connect{0}, tls{0}, firstByte{0}, total{0};
++  curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
++  curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &connects);
++  curl_easy_getinfo(easy, CURLINFO_OS_ERRNO, &osError);
++  curl_easy_getinfo(easy, CURLINFO_NAMELOOKUP_TIME, &dns);
++  curl_easy_getinfo(easy, CURLINFO_CONNECT_TIME, &connect);
++  curl_easy_getinfo(easy, CURLINFO_APPCONNECT_TIME, &tls);
++  curl_easy_getinfo(easy, CURLINFO_STARTTRANSFER_TIME, &firstByte);
++  curl_easy_getinfo(easy, CURLINFO_TOTAL_TIME, &total);
++  bool closeHeader{false};
++  long keepalive{-1};
++  // The matched LibreELEC curl 8.6 supports the parsed-header API. Inspect only
++  // fixed booleans/numeric timeout; never emit arbitrary server header values.
++#if LIBCURL_VERSION_NUM >= 0x075300
++  curl_header* header{nullptr};
++  if (curl_easy_header(easy, "Connection", 0, CURLH_HEADER, -1, &header) == CURLHE_OK)
++  {
++    std::string value(header->value);
++    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
++    closeHeader = value.find("close") != std::string::npos;
++  }
++  if (curl_easy_header(easy, "Keep-Alive", 0, CURLH_HEADER, -1, &header) == CURLHE_OK)
++  {
++    std::string value(header->value);
++    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
++    const auto start = value.find("timeout=");
++    if (start != std::string::npos && start + 8 < value.size() && std::isdigit(static_cast<unsigned char>(value[start+8])))
++    {
++      keepalive = 0;
++      for (auto i = start + 8; i < value.size() && std::isdigit(static_cast<unsigned char>(value[i])); ++i)
++        keepalive = std::min(86400L, keepalive * 10 + value[i] - '0');
++    }
++  }
++#endif
++  std::ostringstream out;
++  out << "phase=" << phase << " curl=" << result << " http=" << status
++      << " timeout=" << (result == CURLE_OPERATION_TIMEDOUT) << " os_errno=" << osError
++      << " new_connections=" << connects << " dns_ms=" << static_cast<long>(dns*1000)
++      << " connect_ms=" << static_cast<long>(connect*1000) << " tls_ms=" << static_cast<long>(tls*1000)
++      << " first_byte_ms=" << static_cast<long>(firstByte*1000) << " total_ms=" << static_cast<long>(total*1000)
++      << " connection_close=" << closeHeader << " keepalive_seconds=" << keepalive;
++  Diagnostic(out.str());
++}
++
+ bool CBrokerWarmup::Post(const std::string& operation, const std::string& body, std::string* reply)
+ {
+   auto* easy = curl_easy_init();
+@@ -71,6 +134,7 @@ bool CBrokerWarmup::Post(const std::string& operation, const std::string& body,
+   const auto result = curl_easy_perform(easy);
+   long status{0};
+   curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
++  Diagnostic("phase=control operation=" + operation + " curl=" + std::to_string(result) + " http=" + std::to_string(status));
+   curl_easy_cleanup(easy);
+   curl_slist_free_all(headers);
+   if (reply) *reply = text;
+@@ -81,6 +145,7 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url, bool orig
+ {
+   if (m_state != State::EMPTY || (m_route != "direct" && m_route != "regional")) return false;
+   m_origin = origin;
++  Diagnostic(std::string("phase=prepare mode=") + (origin ? "origin" : "manifest") + " timeout_ms=" + (origin ? "5000" : "3000"));
+   auto* parsed = curl_url();
+   char *host{nullptr}, *port{nullptr}, *scheme{nullptr};
+   const bool valid = parsed && curl_url_set(parsed, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK &&
+@@ -135,6 +200,7 @@ bool CBrokerWarmup::Prepare(CURL_HANDLE* easy, const std::string& url, bool orig
+ bool CBrokerWarmup::Arm(CURL_HANDLE* easy, bool retryRedirect)
+ {
+   if (!Warm()) return false;
++  Diagnostic("phase=borrow age_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-m_preparedAt).count()) + " expired=" + std::to_string(Expired()));
+   m_retryRedirect = retryRedirect;
+   std::random_device random;
+   m_attempt.clear();
+@@ -168,12 +234,16 @@ int CBrokerWarmup::BeforeRequest(void* opaque, char*, char*, int, int localPort)
+ 
+ bool CBrokerWarmup::Promote(int localPort)
+ {
+-  if (m_state != State::PENDING || localPort != m_port ||
+-      !Post("promote", Ownership() + "&source_port=" + std::to_string(localPort)))
++  const char* reason = m_state != State::PENDING ? "invalid_state" :
++      localPort != m_port ? "socket_changed" :
++      !Post("promote", Ownership() + "&source_port=" + std::to_string(localPort)) ? "control_refused" : nullptr;
++  if (reason)
+   {
+-    m_retryCold = true; // No HTTP request has been sent on this attempt.
++    Diagnostic(std::string("phase=fallback reason=") + reason + " before_http=1");
++    m_retryCold = true;
+     return false;
+   }
++  Diagnostic("phase=promoted same_socket=1");
+   m_acknowledged = true;
+   return true;
+ }
+@@ -181,6 +251,7 @@ bool CBrokerWarmup::Promote(int localPort)
+ bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
+ {
+   if (!Active()) return m_state == State::WARM || m_state == State::DONE;
++  TransferDiagnostic(easy, result, m_state == State::PREPARING ? "probe_result" : "foreground_result");
+   long status{0};
+   curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+   if (m_state == State::PENDING && m_retryRedirect && result == CURLE_OK && status >= 300 && status < 400)
+@@ -192,21 +263,24 @@ bool CBrokerWarmup::Finish(CURL_HANDLE* easy, int result)
+     if (m_state == State::PREPARING)
+     {
+       curl_easy_getinfo(easy, CURLINFO_LOCAL_PORT, &m_port);
+-      if (m_port) { m_state = State::WARM; return true; }
++      if (m_port) { m_state = State::WARM; m_preparedAt = std::chrono::steady_clock::now(); Diagnostic("phase=prepared"); return true; }
+     }
+     else if (Post("complete", Ownership()))
+     {
++      Diagnostic("phase=completed");
+       m_state = State::DONE;
+       m_credential.clear();
+       return true;
+     }
+   }
++  Diagnostic("phase=rejected reason=transfer_or_completion_failed");
+   Abort(easy);
+   return false;
+ }
+ 
+ void CBrokerWarmup::Abort(CURL_HANDLE* easy)
+ {
++  Diagnostic("phase=dispose state=" + std::to_string(static_cast<int>(m_state)));
+   if (m_state != State::FAILED && m_state != State::DONE && !m_ticket.empty())
+     Post("cancel", Ownership());
+   curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
+diff --git a/xbmc/filesystem/BrokerWarmup.h b/xbmc/filesystem/BrokerWarmup.h
+index 02cd8f6..cbc4474 100644
+--- a/xbmc/filesystem/BrokerWarmup.h
++++ b/xbmc/filesystem/BrokerWarmup.h
+@@ -3,6 +3,7 @@
+ 
+ #include <string>
+ #include <chrono>
++#include <functional>
+ 
+ typedef void CURL_HANDLE;
+ struct curl_slist;
+@@ -15,7 +16,8 @@ class CBrokerWarmup
+ {
+ public:
+   CBrokerWarmup(std::string endpoint, std::string credential, std::string route,
+-               std::string ca = {}, int lifetime = 0, std::string owner = {});
++               std::string ca = {}, int lifetime = 0, std::string owner = {},
++               std::function<void(const std::string&)> diagnostic = {});
+   ~CBrokerWarmup();
+   CBrokerWarmup(const CBrokerWarmup&) = delete;
+   CBrokerWarmup& operator=(const CBrokerWarmup&) = delete;
+@@ -33,6 +35,11 @@ public:
+   bool OwnedBy(const std::string& owner) const { return m_owner == owner; }
+ 
+ private:
++  void Diagnostic(const std::string& event) const;
++  void TransferDiagnostic(CURL_HANDLE* easy, int result, const char* phase) const;
++  std::function<void(const std::string&)> m_diagnostic;
++  unsigned long long m_diagnosticId{0};
++  std::chrono::steady_clock::time_point m_preparedAt;
+   enum class State { EMPTY, PREPARING, WARM, PENDING, DONE, FAILED };
+   static int BeforeRequest(void* opaque, char*, char*, int, int localPort);
+   bool Post(const std::string& operation, const std::string& body, std::string* reply = nullptr);
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index a8ad8c6..eee6afa 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -1173,7 +1173,8 @@ bool CCurlFile::Open(const CURL& url)
+       lifetime = std::stoi(value);
+       if (lifetime < 5 || lifetime > 120) return false;
+     }
+-    m_state->m_warmup = std::make_shared<CBrokerWarmup>(endpoint, credential, warmRoute, advanced->m_caTrustFile, lifetime, warmOwner);
++    m_state->m_warmup = std::make_shared<CBrokerWarmup>(endpoint, credential, warmRoute, advanced->m_caTrustFile, lifetime, warmOwner,
++        [](const std::string& event) { CLog::Log(LOGDEBUG, "[broker-warmup-native] {}", event); });
+     g_curlInterface.SetWarmup(m_state->m_easyHandle, m_state->m_warmup);
+   }
+ 
